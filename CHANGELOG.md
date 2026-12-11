@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.5 — Windows test portability — 2026-12-11
+
+- Fixed the account-isolation test's selective Git discovery mock to forward optional arguments, including the explicit `path` used by Windows executable resolution. The real credential-isolation check still runs.
+- Wrote progress-test output through binary stdout so Windows text newline translation cannot turn the intended CRLF into CRCRLF. Added a real-pipe regression for split CRLF, intentional blank lines and final unterminated output; the production stream parser remains unchanged.
+- Compared recovered repository directories using filesystem identity, allowing Windows 8.3 aliases and long paths to identify the same directory. Exercised alternate path spelling in the initialization recovery test while retaining all clone/init/branch outcome assertions.
+- Updated version metadata and build guidance. The complete CI regression gate remains required; no test is disabled or newly skipped. The corrected Windows build and installer still need their native CI run.
+
 ## 2.5.4 — Workflow file access — 2026-12-11
 
 - Added one **Workflow file access** card on GitHub account with detected permission status. Confirmed access, confirmed missing scope and unknown scope metadata remain distinct; a saved preference cannot claim GitHub permission.

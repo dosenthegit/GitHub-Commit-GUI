@@ -64,16 +64,36 @@ class OperationRuntimeTests(unittest.TestCase):
     def test_carriage_return_progress_arrives_before_exit_and_crlf_is_one_line(self):
         with tempfile.TemporaryDirectory() as temp:
             finished = Path(temp) / 'finished'
-            code = ('import time,pathlib; '
-                    'print("Receiving objects: 10%",end="\\r",flush=True); time.sleep(.15); '
-                    'print("Receiving objects: 90%",end="\\r\\n",flush=True); time.sleep(.15); '
-                    'pathlib.Path(' + repr(str(finished)) + ').touch(); print("Done",flush=True)')
+            # Use binary stdout: Windows text output translates an explicit
+            # CRLF to CRCRLF, which would add a real empty progress record.
+            code = ('import sys,time,pathlib; '
+                    'sys.stdout.buffer.write(b"Receiving objects: 10%\\r"); sys.stdout.buffer.flush(); time.sleep(.15); '
+                    'sys.stdout.buffer.write(b"Receiving objects: 90%\\r\\n"); sys.stdout.buffer.flush(); time.sleep(.15); '
+                    'pathlib.Path(' + repr(str(finished)) + ').touch(); '
+                    'sys.stdout.buffer.write(b"Done\\n"); sys.stdout.buffer.flush()')
             seen = []
             stream([sys.executable, '-c', code], lambda line: seen.append((line, finished.exists())))
             self.assertEqual([line for line, _ in seen], ['Receiving objects: 10%', 'Receiving objects: 90%', 'Done'])
             self.assertFalse(seen[0][1])
             self.assertFalse(seen[1][1])
             self.assertTrue(seen[2][1])
+
+    def test_stream_handles_split_crlf_without_discarding_blank_lines(self):
+        payload = b'First\rProgress\r\n\nSecond\r\n\r\nFinal'
+        code = 'import sys; sys.stdout.buffer.write(' + repr(payload) + '); sys.stdout.buffer.flush()'
+        read_chunks = git_backend._pipe_chunks
+
+        def one_byte_chunks(pipe, stopped):
+            # Keep the real process/pipe transport, but split every CRLF pair
+            # across reader chunks independently of operating-system buffering.
+            for chunk in read_chunks(pipe, stopped):
+                for value in chunk:
+                    yield bytes((value,))
+
+        seen = []
+        with patch('git_backend._pipe_chunks', side_effect=one_byte_chunks):
+            stream([sys.executable, '-c', code], seen.append)
+        self.assertEqual(seen, ['First', 'Progress', '', 'Second', '', 'Final'])
 
     def test_cancellation_stops_running_process_and_its_child(self):
         with tempfile.TemporaryDirectory() as temp:

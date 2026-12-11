@@ -182,8 +182,11 @@ class AccountIsolationTests(unittest.TestCase):
             os.chdir(self.repo)
             # Even the fresh neutral directory is placed under the malicious
             # repository; the Git discovery ceiling must prevent walking up.
+            # shutil is shared with the Windows command resolver, which also
+            # calls which() with an explicit path keyword.
             with patch('tempfile.tempdir', str(self.repo)), \
-                    patch('account.shutil.which', side_effect=lambda name: which(name) if name == 'git' else None), \
+                    patch('account.shutil.which', side_effect=lambda name, *args, **kwargs:
+                          which(name, *args, **kwargs) if name == 'git' else None), \
                     patch('account.urllib.request.build_opener') as opener:
                 opener.return_value.open.return_value.__enter__.return_value.read.return_value = b'{"login":"isolated-user"}'
                 account = detect_account()

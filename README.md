@@ -1,18 +1,18 @@
 # GitHub Commit GUI
 
-**Version 2.5.4 · Windows / Linux · Local desktop application**
+**Version 2.5.5 · Windows / Linux · Local desktop application**
 
 Choose changes confidently, inspect exact file versions, create a local commit and publish a reviewed set of commits to GitHub. The interface uses the PackMount-inspired sidebar, clear workflow cards, and Dark, Light and Midnight themes. The application and documentation are in English.
 
 [Workspace guide](docs/WORKSPACE.md) · [Safety model](docs/SAFETY.md) · [Build and release](docs/BUILD.md) · [Changelog](CHANGELOG.md)
 
-## What's new in 2.5.4
+## What's new in 2.5.5
 
-- **Workflow file access** has its own section under sign-in on **GitHub account**. It reports whether the checked credential includes GitHub's `workflow` scope, is known to lack it, or cannot be verified. Permission status is detected from the account; it is not a local checkbox.
-- **Enable workflow access…** extends a verified GitHub CLI sign-in through GitHub's browser approval flow, then checks the result. This addresses push rejections for files such as `.github/workflows/build-release.yml` without requiring another local commit.
-- **Connect Git HTTPS** stays a separate, confirmed action when Git needs to use the GitHub CLI credential. Workflow access does not change repository Actions settings, sign you out, or push automatically.
+- **Windows regression fixes:** the account-isolation test accepts the Windows executable resolver's `path` argument, progress fixtures write exact bytes without platform newline translation, and repository recovery checks compare directory identity across short and long Windows path aliases.
+- **Stronger portable coverage:** progress checks include CRLF split across pipe reads, intentional blank lines and the final unterminated line. Initialization recovery is also exercised through an alternate path spelling.
+- **Build instructions** explain how to run the corrected source: commit and push this version, then use its new workflow run. Re-running an older failed run tests the older commit.
 
-Operation progress, cancellation, responsive large lists and recovery from 2.5.3 remain available. After access is granted, return to **Workspace → Review push** to publish the existing local commit.
+**Workflow file access** from 2.5.4 remains under **GitHub account**. **Enable workflow access…** requests the additional scope for a verified GitHub CLI sign-in through browser approval, then checks the result. **Connect Git HTTPS** remains a separate action. After access is granted, return to **Workspace → Review push** to publish the existing local commit. Operation progress, cancellation, responsive large lists and recovery also remain available.
 
 **Exact review** and **Safety checks** remain independent options in **Workspace → Review & commit**, both on by default. Their preferences are remembered. Partial staging, path/branch/author consistency, final commit confirmation, explicit push confirmation and non-forced push remain in every mode.
 
@@ -25,7 +25,7 @@ Operation progress, cancellation, responsive large lists and recovery from 2.5.3
 The supplied source-based Debian package installs the application, icon, launcher and desktop entry. Python/Tk and Git remain system dependencies.
 
 ```bash
-sudo apt install ./GitHubCommitGUI-Linux-source_2.5.4_all.deb
+sudo apt install ./GitHubCommitGUI-Linux-source_2.5.5_all.deb
 ```
 
 Start **GitHub Commit GUI** from the application menu, or run:
@@ -43,8 +43,8 @@ Linux:
 ```bash
 sudo apt update
 sudo apt install git gh python3 python3-tk openssh-client
-unzip github-commit-gui-2.5.4.zip
-cd github-commit-gui-2.5.4
+unzip github-commit-gui-2.5.5.zip
+cd github-commit-gui-2.5.5
 bash start.sh
 ```
 

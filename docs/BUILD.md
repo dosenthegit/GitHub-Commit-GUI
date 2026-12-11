@@ -1,6 +1,6 @@
 # Build and release
 
-GitHub Commit GUI 2.5.4. Git 2.29 or newer is required. Build separately on the target operating system. The native packages bundle Python/Tk; system Git and gh remain external so existing credentials and Git configuration remain usable.
+GitHub Commit GUI 2.5.5. Git 2.29 or newer is required. Build separately on the target operating system. The native packages bundle Python/Tk; system Git and gh remain external so existing credentials and Git configuration remain usable.
 
 ## GitHub Actions (recommended)
 
@@ -9,8 +9,8 @@ GitHub Commit GUI 2.5.4. Git 2.29 or newer is required. Build separately on the 
 3. For a release, update `VERSION` in `platform_support.py` (and documentation) and commit. Create a tag that matches the exact version, e.g.:
 
    ```bash
-   git tag -a v2.5.4 -m "Release 2.5.4"
-   git push origin v2.5.4
+   git tag -a v2.5.5 -m "Release 2.5.5"
+   git push origin v2.5.5
    ```
 
 4. CI runs all regression tests, builds executable packages, smoke-tests the frozen executable and packages, and checks that the tag matches `VERSION`. The release job runs only after both build jobs succeed. It validates the four-file inventory and generates `SHA256SUMS.txt`. It creates a **draft** release with the four files and hashes. Review the build log, test the actual downloads on clean target computers, then publish the draft manually. No release is created on PRs, normal pushes or manual workflow runs. The repository's Actions policies must permit the release job's `contents: write` permission.
@@ -24,6 +24,12 @@ Expected release assets:
 - `SHA256SUMS.txt`
 
 Use Linux `sha256sum -c SHA256SUMS.txt` or PowerShell `Get-FileHash -Algorithm SHA256 <filename>` and compare the results with the published list. Checksums detect corruption, not publisher authenticity. The build is not code-signed. Production distribution should use trusted code signing and signing keys managed outside the repository. Before public Debian distribution, set `PACKAGE_MAINTAINER` to your actual maintainer name and email (the default uses a reserved placeholder address). Review workflow dependencies before enabling release permissions. CI uses versioned PyInstaller and appimagetool and major-version Actions tags; for a hardened supply chain, pin reviewed action commit hashes and external binary checksums.
+
+### Updating after the Windows test failures
+
+Version 2.5.5 corrects three test-fixture assumptions behind the reported 2.5.4 Windows failures: the signature of the selective `shutil.which` mock, text-mode CRLF translation, and comparisons between short and long names for the same repository directory. The regression gate and application safeguards are retained.
+
+Copy the contents of the new source folder into the existing repository root, review the changed files, commit and push. A push to `main` starts a new build; on another branch, open a pull request or select that branch with **Run workflow**. Open the run for the new commit. **Re-run jobs** on the previous failed run uses the previous commit SHA, so it cannot pick up these fixes. See [GitHub's rerun documentation](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 
 ## Local Windows build
 
@@ -68,11 +74,11 @@ APPIMAGETOOL=/path/to/appimagetool-x86_64.AppImage bash scripts/package_linux.sh
 bash scripts/package_linux.sh source
 ```
 
-This produces `dist/GitHubCommitGUI-Linux-source_2.5.4_all.deb`. It has an application-menu entry, an icon, launcher and apt dependencies for Python/Tk and Git. It is an alternative to the native Debian package, not included in the four CI release assets. `gh` and SSH are recommended apt dependencies; if unavailable, install them using Settings guidance. Use `sudo apt install ./dist/GitHubCommitGUI-Linux-source_2.5.4_all.deb`, then run `github-commit-gui`.
+This produces `dist/GitHubCommitGUI-Linux-source_2.5.5_all.deb`. It has an application-menu entry, an icon, launcher and apt dependencies for Python/Tk and Git. It is an alternative to the native Debian package, not included in the four CI release assets. `gh` and SSH are recommended apt dependencies; if unavailable, install them using Settings guidance. Use `sudo apt install ./dist/GitHubCommitGUI-Linux-source_2.5.5_all.deb`, then run `github-commit-gui`.
 
 ## Verification before production use
 
-For 2.5.4, the verification suite covers the source, headless Workspace controller, review/check options, status presentation and real local Git operations. Workflow access uses simulated account/scope and CLI results; no real OAuth grant is part of the automated checks. The native Tk GUI suite requires a graphical display, which is unavailable in this environment. The source Debian package can be built and its modules checked without a display; this is not a GUI smoke test. Both CI jobs and desktop checks remain necessary before publishing a release.
+For 2.5.5, the verification suite covers the source, headless Workspace controller, review/check options, status presentation and real local Git operations, including portable progress and repository-identity regressions. Workflow access uses simulated account/scope and CLI results; no real OAuth grant is part of the automated checks. The reported Windows test failures have targeted fixes, but the corrected source still needs its native Windows CI run. The native Tk GUI suite requires a graphical display, which is unavailable in this environment. The source Debian package can be built and its modules checked without a display; this is not a GUI smoke test. Both CI jobs and desktop checks remain necessary before publishing a release.
 
 
 - Clean Windows 10/11 x64 and Linux Mint/Ubuntu/Debian desktop: install, launch, inspect icon and layout, clone/open a test repo, commit a hidden file, preview and push, restart, sign out, uninstall and verify settings remain.

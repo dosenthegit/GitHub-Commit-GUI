@@ -44,7 +44,11 @@ class WorkflowRecoveryTests(unittest.TestCase):
                                        stderr=subprocess.STDOUT).decode().strip()
 
     def assert_recovery_state(self, path, activity):
-        self.assertEqual(Path(self.app.repo.root), Path(path))
+        # Git may expand a Windows 8.3 alias (for example RUNNER~1) to its
+        # long name. The recovered repository must be the same directory,
+        # regardless of the path spelling returned by the file chooser.
+        self.assertTrue(Path(self.app.repo.root).samefile(path),
+                        f'Recovery opened {self.app.repo.root!r} instead of {str(path)!r}')
         self.assertEqual(self.app.current_page, 'workspace')
         self.assertFalse(self.app.status_available)
         self.assertFalse(self.app._workspace_action_failed)
@@ -81,8 +85,11 @@ class WorkflowRecoveryTests(unittest.TestCase):
     def test_completed_initialization_remains_open_when_first_snapshot_fails(self):
         target = self.parent / 'new-project'
         target.mkdir()
+        # Exercise a different spelling of the same directory on every OS;
+        # Windows runners can also supply short aliases for temporary paths.
+        selected = target / '..' / target.name
         (target / 'keep.txt').write_text('Working file stays intact\n')
-        with patch('github_commit_gui.filedialog.askdirectory', return_value=str(target)), \
+        with patch('github_commit_gui.filedialog.askdirectory', return_value=str(selected)), \
                 patch.object(Repository, 'snapshot', side_effect=GitError('Fixture post-init status failure')):
             self.app.init_repo()
             self.fixture.drain_tasks()
@@ -90,7 +97,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertTrue((target / '.git').is_dir())
         self.assertEqual(self.git(target, 'symbolic-ref', '--short', 'HEAD'), 'main')
         self.assertEqual((target / 'keep.txt').read_text(), 'Working file stays intact\n')
-        self.assert_recovery_state(target, 'initialized')
+        self.assert_recovery_state(selected, 'initialized')
 
     def test_interrupted_clone_preserves_destination_and_draft_without_retry(self):
         url = 'https://github.com/audit/interrupted.git'
