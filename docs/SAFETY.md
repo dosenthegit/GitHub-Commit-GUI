@@ -1,6 +1,6 @@
 # Safety model and limits
 
-GitHub Commit GUI 2.5.5 is a local review/commit client with conservative checks. It is not a security sandbox, a complete secret scanner or a replacement for server-side repository controls.
+GitHub Commit GUI 2.5.6 is a local review/commit client with conservative checks. It is not a security sandbox, a complete secret scanner or a replacement for server-side repository controls.
 
 ## Optional review and scanning
 

@@ -4,6 +4,7 @@ These are deliberately skipped when Linux has no DISPLAY. Headless controller
 tests live separately in test_workspace_controller.py and do not claim to
 validate rendering, actual Tk bindings, dialogs or native desktop behavior.
 """
+import gc
 import os
 import tempfile
 import time
@@ -20,9 +21,14 @@ from workspace import path_id
                      'Real GUI tests require a native desktop or DISPLAY/Xvfb')
 class GuiTests(unittest.TestCase):
     def setUp(self):
+        self.root = None
+        self.app = None
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.env = patch.dict(os.environ, {'XDG_CONFIG_HOME': self.tmp.name})
         self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.release_gui)
         self.path = Path(self.tmp.name) / 'project'
         self.path.mkdir()
         self.git('init', '-b', 'main')
@@ -42,10 +48,33 @@ class GuiTests(unittest.TestCase):
         self.app.navigate('workspace')
         self.root.update()
 
-    def tearDown(self):
-        self.app.close()
-        self.env.stop()
-        self.tmp.cleanup()
+    def release_gui(self):
+        # Destroying Tk widgets alone does not release the Python interpreter
+        # graph. Keep it on this thread until workers stop, then collect cycles
+        # here instead of leaving them for a later headless test's worker GC.
+        root, app = self.root, self.app
+        if root is None:
+            return
+        try:
+            if app is None:
+                root.destroy()
+            else:
+                with patch('github_commit_gui.messagebox.askyesno', return_value=True), \
+                        patch('github_commit_gui.messagebox.showinfo'), \
+                        patch('github_commit_gui.messagebox.showwarning'), \
+                        patch('github_commit_gui.messagebox.showerror'):
+                    app.close()
+                    deadline = time.monotonic() + 15
+                    while not getattr(app, '_closed', False) or app.active_workers():
+                        self.assertLess(time.monotonic(), deadline,
+                                        'GUI shutdown did not finish before fixture cleanup')
+                        root.update()
+                        time.sleep(.005)
+        finally:
+            self.app = None
+            self.root = None
+            app = root = None
+            gc.collect()
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.path), *args], stderr=subprocess.STDOUT).decode().strip()

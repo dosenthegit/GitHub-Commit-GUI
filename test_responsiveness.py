@@ -6,10 +6,15 @@ Tcl-only grab path models the native chooser/message-box ownership that cannot
 be resolved through Tkinter's Python widget registry. Native rendering is not
 covered by this suite.
 """
+import gc
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 import unittest
+from pathlib import Path
+from textwrap import dedent
 from unittest.mock import patch
 
 import test_workspace_controller as controller
@@ -19,10 +24,17 @@ from workspace import path_id
 
 class EventLoopResponsivenessTests(unittest.TestCase):
     def setUp(self):
+        self.app = None
+        self.interp = None
+        self.release_workers = []
+        self.error_dialog = None
         self.fixture = controller.WorkspaceControllerTests(methodName='runTest')
         self.fixture.setUp()
+        self.addCleanup(self.fixture.tearDown)
         self.fixture.enable_task_harness()
         self.app = self.fixture.app
+        # addCleanup also runs when a later part of setUp fails.
+        self.addCleanup(self.release_interpreter)
         self.interp = tk.Tcl()
         self.app.window = self.interp
         self.grab = ''
@@ -31,20 +43,53 @@ class EventLoopResponsivenessTests(unittest.TestCase):
         self.interp.createcommand('winfo', lambda *args: '1' if args[0] == 'exists' else '')
         self.callback_errors = []
         self.interp.report_callback_exception = self.record_callback_error
-        self.release_workers = []
         self.wait_number = 0
         self.error_box = patch('github_commit_gui.messagebox.showerror')
         self.error_dialog = self.error_box.start()
+        self.addCleanup(self.error_box.stop)
 
-    def tearDown(self):
+    def release_interpreter(self):
+        # Tcl interpreters must be released by their creating thread. In
+        # particular, report_callback_exception holds a bound TestCase method
+        # and used to leave a cycle for a later Git worker's GC to collect.
+        app, interp = self.app, self.interp
         for release in self.release_workers:
             release.set()
-        for ident in self.interp.tk.splitlist(self.interp.tk.call('after', 'info')):
-            self.interp.after_cancel(ident)
-        self.interp.tk.deletecommand('grab')
-        self.interp.tk.deletecommand('winfo')
-        self.error_box.stop()
-        self.fixture.tearDown()
+        if app is not None:
+            app._closing = True
+            for name in ('_cancel_event', '_auto_cancel'):
+                cancel = getattr(app, name, None)
+                if cancel is not None:
+                    cancel.set()
+            for cancel in getattr(app, '_background_cancels', ()):
+                cancel.set()
+            deadline = time.monotonic() + 15
+            while app.active_workers():
+                self.assertLess(time.monotonic(), deadline,
+                                'A fixture worker did not exit before Tcl cleanup')
+                for worker in app.active_workers():
+                    worker.join(.02)
+        try:
+            if interp is not None:
+                for ident in interp.tk.splitlist(interp.tk.call('after', 'info')):
+                    interp.after_cancel(ident)
+                for command in ('grab', 'winfo'):
+                    if interp.tk.call('info', 'commands', command):
+                        interp.tk.deletecommand(command)
+                interp.__dict__.pop('report_callback_exception', None)
+        finally:
+            if app is not None:
+                # Large-list tests temporarily alias the same tkapp directly.
+                app.table.__dict__.pop('tk', None)
+                app.window = controller.Window()
+            if self.error_dialog is not None:
+                self.error_dialog.reset_mock()
+            self.error_dialog = None
+            self.fixture.app = None
+            self.app = None
+            self.interp = None
+            app = interp = None
+            gc.collect()
 
     def record_callback_error(self, kind, value, trace):
         self.callback_errors.append((kind.__name__, str(value)))
@@ -430,6 +475,48 @@ class EventLoopResponsivenessTests(unittest.TestCase):
         self.assertEqual(a.table.yview()[0], .4)
         self.assertIn('1 included outside', a.coverage.get())
         self.assertEqual(self.callback_errors, [])
+
+
+class InterpreterLifetimeTests(unittest.TestCase):
+    def test_completed_tcl_fixtures_survive_later_worker_garbage_collection(self):
+        # A wrong-thread Tcl finalizer aborts the whole process, so contain the
+        # regression in a child. Every fixture still uses its real Tcl timers.
+        code = dedent('''
+            import gc
+            import threading
+            import unittest
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            except ImportError:
+                pass
+            from test_responsiveness import EventLoopResponsivenessTests
+            names = (
+                'test_queue_burst_yields_to_other_tcl_callbacks',
+                'test_large_workspace_render_yields_and_preserves_every_row_and_selection',
+                'test_done_callback_exception_does_not_stop_later_tasks',
+            )
+            result = unittest.TestResult()
+            for name in names:
+                case = EventLoopResponsivenessTests(name)
+                case.run(result)
+                assert result.wasSuccessful(), repr(result.errors + result.failures)
+                del case
+                worker = threading.Thread(target=gc.collect)
+                worker.start()
+                worker.join(5)
+                assert not worker.is_alive(), 'Worker GC did not finish'
+            assert result.testsRun == len(names) and not result.skipped
+            print('Tcl fixture cleanup survived worker collection')
+        ''')
+        result = subprocess.run([sys.executable, '-X', 'faulthandler', '-c', code],
+                                cwd=Path(__file__).resolve().parent,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, timeout=45)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn('Tcl_AsyncDelete', output)
+        self.assertIn('Tcl fixture cleanup survived worker collection', output)
 
 
 if __name__ == '__main__':

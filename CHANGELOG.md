@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.6 — Tcl lifecycle and safe shutdown — 2026-12-11
+
+- Fixed GUI/Tcl test teardown retaining interpreter reference cycles that could later be collected by a background Git thread. Timers, callbacks and interpreter references are released on the creating thread after owned workers stop.
+- Added an isolated-process regression for the fatal `Tcl_AsyncDelete` cleanup failure and worker-lifecycle checks. Existing clone/init/branch recovery and native GUI tests remain enabled.
+- Tracked foreground Git, automatic refresh and advisory/detail-read workers. Window destruction now waits asynchronously for actual worker exit; receiving a completion event alone is not treated as proof that the thread has exited.
+- Integrated the Node.js 24 workflow update: checkout 7.0.1, setup-python 7.1.0, upload-artifact 7.0.2 and download-artifact 8.0.2, each pinned to its release commit. Python 3.12, native package tests and draft-release gates remain configured.
+
 ## 2.5.5 — Windows test portability — 2026-12-11
 
 - Fixed the account-isolation test's selective Git discovery mock to forward optional arguments, including the explicit `path` used by Windows executable resolution. The real credential-isolation check still runs.

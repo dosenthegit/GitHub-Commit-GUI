@@ -669,11 +669,15 @@ class WorkspaceUI:
 
     def background_read(self, action, callback, cancel_event=None):
         cancel_event = cancel_event or threading.Event()
+        if getattr(self, '_closing', False) or getattr(self, '_close_when_idle', False):
+            cancel_event.set()
+            return cancel_event
         if not hasattr(self, '_background_cancels'): self._background_cancels = set()
         self._background_cancels.add(cancel_event)
         def finish(result, error):
             self._background_cancels.discard(cancel_event)
-            if not getattr(self, '_closing', False): callback(result, error)
+            if not getattr(self, '_closing', False) and not getattr(self, '_close_when_idle', False):
+                callback(result, error)
         def worker():
             try:
                 with operation(cancel_event, timeout=60):
@@ -682,7 +686,11 @@ class WorkspaceUI:
                 result, error = None, 'Read cancelled.'
             except Exception as exc: result, error = None, safe_output(str(exc))
             self.events.put(('ui', finish, result, error))
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.start_worker(worker)
+        except Exception as exc:
+            self._background_cancels.discard(cancel_event)
+            self.events.put(('ui', finish, None, safe_output(str(exc))))
         return cancel_event
 
     def inspect_highlighted(self, event=None):

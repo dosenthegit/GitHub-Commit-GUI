@@ -1,16 +1,17 @@
 # GitHub Commit GUI
 
-**Version 2.5.5 · Windows / Linux · Local desktop application**
+**Version 2.5.6 · Windows / Linux · Local desktop application**
 
 Choose changes confidently, inspect exact file versions, create a local commit and publish a reviewed set of commits to GitHub. The interface uses the PackMount-inspired sidebar, clear workflow cards, and Dark, Light and Midnight themes. The application and documentation are in English.
 
 [Workspace guide](docs/WORKSPACE.md) · [Safety model](docs/SAFETY.md) · [Build and release](docs/BUILD.md) · [Changelog](CHANGELOG.md)
 
-## What's new in 2.5.5
+## What's new in 2.5.6
 
-- **Windows regression fixes:** the account-isolation test accepts the Windows executable resolver's `path` argument, progress fixtures write exact bytes without platform newline translation, and repository recovery checks compare directory identity across short and long Windows path aliases.
-- **Stronger portable coverage:** progress checks include CRLF split across pipe reads, intentional blank lines and the final unterminated line. Initialization recovery is also exercised through an alternate path spelling.
-- **Build instructions** explain how to run the corrected source: commit and push this version, then use its new workflow run. Re-running an older failed run tests the older commit.
+- **Tcl/Tk cleanup:** GUI and real-Tcl test fixtures release their interpreter references on the creating thread, after their workers have stopped. This addresses the fatal `Tcl_AsyncDelete: async handler deleted by the wrong thread` crash that could surface during a later Git test.
+- **Responsive shutdown:** the app tracks its Git and background-read workers and waits for their actual exit before destroying the window. Closing continues through the GUI event loop, with cancellation and repository-state recovery retained.
+- **Regression coverage:** an isolated process exercises interpreter cleanup followed by garbage collection in another thread. Worker-lifecycle checks cover shutdown ordering and late callbacks.
+- **Node.js 24 build actions:** the previously supplied workflow update is included, with all four GitHub Actions pinned to their verified release commits.
 
 **Workflow file access** from 2.5.4 remains under **GitHub account**. **Enable workflow access…** requests the additional scope for a verified GitHub CLI sign-in through browser approval, then checks the result. **Connect Git HTTPS** remains a separate action. After access is granted, return to **Workspace → Review push** to publish the existing local commit. Operation progress, cancellation, responsive large lists and recovery also remain available.
 
@@ -25,7 +26,7 @@ Choose changes confidently, inspect exact file versions, create a local commit a
 The supplied source-based Debian package installs the application, icon, launcher and desktop entry. Python/Tk and Git remain system dependencies.
 
 ```bash
-sudo apt install ./GitHubCommitGUI-Linux-source_2.5.5_all.deb
+sudo apt install ./GitHubCommitGUI-Linux-source_2.5.6_all.deb
 ```
 
 Start **GitHub Commit GUI** from the application menu, or run:
@@ -43,8 +44,8 @@ Linux:
 ```bash
 sudo apt update
 sudo apt install git gh python3 python3-tk openssh-client
-unzip github-commit-gui-2.5.5.zip
-cd github-commit-gui-2.5.5
+unzip github-commit-gui-2.5.6.zip
+cd github-commit-gui-2.5.6
 bash start.sh
 ```
 

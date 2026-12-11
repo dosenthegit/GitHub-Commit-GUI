@@ -117,7 +117,11 @@ class App(WorkspaceUI):
         self._account_generation = 0
         self._tools_generation = 0
         self._closing = False
+        self._closed = False
+        self._close_id = None
         self._close_when_idle = False
+        self._worker_threads = []
+        self._deferred_close_events = []
         self._operation_started = None
         self._operation_phase = ''
         self._pending_phase = None
@@ -626,8 +630,26 @@ class App(WorkspaceUI):
             button.configure(text='Stopping…'); button.state(['disabled'])
         self.update_operation_display()
 
+    def active_workers(self):
+        """Reap worker handles on the interface thread, never in a worker."""
+        live = [worker for worker in getattr(self, '_worker_threads', ()) if worker.is_alive()]
+        self._worker_threads = live
+        return tuple(live)
+
+    def start_worker(self, target):
+        """Keep the interpreter's owner alive until application work exits."""
+        self.active_workers()
+        worker = threading.Thread(target=target, daemon=True)
+        self._worker_threads.append(worker)
+        try:
+            worker.start()
+        except BaseException:
+            self._worker_threads.remove(worker)
+            raise
+        return worker
+
     def task(self, title, action, callback=None, error_callback=None, show_log=False, timeout=600):
-        if self.busy: return
+        if self.busy or getattr(self, '_closing', False) or getattr(self, '_close_when_idle', False): return
         self.epoch += 1
         auto_cancel = getattr(self, '_auto_cancel', None)
         if auto_cancel is not None: auto_cancel.set()
@@ -659,10 +681,21 @@ class App(WorkspaceUI):
                 self.events.put(('cancelled', safe_output(str(exc)), error_callback, title, task_id))
             except Exception as exc:
                 self.events.put(('error', safe_output(str(exc)), error_callback, title, task_id))
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.start_worker(worker)
+        except Exception as exc:
+            self.events.put(('error', safe_output(str(exc)), error_callback, title, task_id))
 
     def dispatch_event(self, event):
         kind = event[0]
+        closing = getattr(self, '_closing', False)
+        pending_close = closing or getattr(self, '_close_when_idle', False)
+        if pending_close:
+            # Keep callback ownership here until its producer has actually
+            # exited, even when a queued result arrives before shutdown.
+            if not hasattr(self, '_deferred_close_events'): self._deferred_close_events = []
+            self._deferred_close_events.append(event)
+            if closing or kind not in ('done', 'error', 'cancelled'): return
         if kind == 'ui':
             event[1](event[2], event[3]); return
         if kind == 'auto':
@@ -685,8 +718,9 @@ class App(WorkspaceUI):
             self.set_text(self.log, event[1] + '\n', True)
             if kind == 'error':
                 self.status.set('Error – see Activity log')
-                if self.current_page != 'workspace': self.navigate('logs')
-                messagebox.showerror('GitHub Commit GUI', event[1], parent=self.window)
+                if not pending_close:
+                    if self.current_page != 'workspace': self.navigate('logs')
+                    messagebox.showerror('GitHub Commit GUI', event[1], parent=self.window)
             else:
                 self.status.set('Operation stopped. Checking the current repository state.')
                 self.record_workspace_activity('Operation stopped; check current Git status before retrying', 'warning')
@@ -695,10 +729,10 @@ class App(WorkspaceUI):
                 elif kind == 'cancelled' and self.repo: self.refresh()
         else:
             self.status.set('Ready')
-            if event[2]: event[2](event[1])
+            if event[2] and not getattr(self, '_close_when_idle', False): event[2](event[1])
         if self.busy or self.review is None: self.commit_btn.state(['disabled'])
         self.update_account_buttons(); self.update_workflow_buttons()
-        if not self.busy and self.current_page == 'history' and kind == 'done': self.show_commit()
+        if not pending_close and not self.busy and self.current_page == 'history' and kind == 'done': self.show_commit()
 
     def report_ui_error(self, exc):
         # An ancillary callback must neither kill the dispatcher nor unlock a
@@ -715,6 +749,7 @@ class App(WorkspaceUI):
 
     def poll(self):
         self._poll_id = None
+        if getattr(self, '_closing', False): return
         lines = []
         try:
             deadline = time.monotonic() + .012
@@ -753,7 +788,9 @@ class App(WorkspaceUI):
                 except tk.TclError: pass
 
     def close(self):
+        if getattr(self, '_closing', False) or getattr(self, '_closed', False): return
         if self.busy:
+            if getattr(self, '_close_when_idle', False): return
             if messagebox.askyesno('Operation in progress', 'Stop the current operation and close after its worker exits?\n\nGit may already have changed the repository. Working files and staging will be kept. Reopen the repository to check its state.', parent=self.window):
                 self._close_when_idle = True; self.cancel_operation()
             return
@@ -762,12 +799,38 @@ class App(WorkspaceUI):
         if auto_cancel is not None: auto_cancel.set()
         for cancel in getattr(self, '_background_cancels', ()):
             cancel.set()
+        for button in getattr(self, 'buttons', ()):
+            button.state(['disabled'])
+        self.message.configure(state='disabled')
         for attr in ('_poll_id','_layout_id','_auth_id','_auto_id','_deps_id','_render_id','_row_render_id'):
             try:
                 ident=getattr(self,attr)
                 if ident is not None: self.window.after_cancel(ident)
             except (tk.TclError,AttributeError): pass
+            setattr(self, attr, None)
+        self.finish_close()
+
+    def finish_close(self):
+        """Wait without blocking Tk, then release queued UI references here."""
+        self._close_id = None
+        if not getattr(self, '_closing', False) or getattr(self, '_closed', False): return
+        if self.active_workers():
+            self.status.set('Closing — waiting for background operations to stop…')
+            self._close_id = self.window.after(25, self.finish_close)
+            return
+        # A queued completion precedes the worker's actual exit. Discard its
+        # callbacks only after every owning worker has returned, on this thread.
+        for pending in (getattr(self, 'events', None), getattr(self, 'log_events', None)):
+            if pending is None: continue
+            while True:
+                try: pending.get_nowait()
+                except queue.Empty: break
+        getattr(self, '_deferred_close_events', []).clear()
+        getattr(self, '_background_cancels', set()).clear()
+        self._auto_cancel = None; self.auto_running = False
+        self._cancel_event = None; self._pending_phase = None
         self.window.destroy()
+        self._closed = True
 
     def require_repo(self):
         if self.busy: return False
@@ -1129,6 +1192,7 @@ class App(WorkspaceUI):
         self.render_workspace_status()
 
     def auto_tick(self):
+        if getattr(self, '_closing', False) or getattr(self, '_close_when_idle', False): return
         self._auto_id = self.window.after(10000,self.auto_tick)
         if (not self.auto_enabled.get() or self.busy or self.auto_running or not self.repo
                 or self.modal_active()
@@ -1145,7 +1209,10 @@ class App(WorkspaceUI):
                     history=repo.history() if history_needed and result[1]!=history_head else None
             except Exception as exc: result=None; history=None; error=safe_output(str(exc))
             self.events.put(('auto',repo,epoch,review,result,error,history))
-        threading.Thread(target=worker,daemon=True).start()
+        try:
+            self.start_worker(worker)
+        except Exception as exc:
+            self.events.put(('auto', repo, epoch, review, None, safe_output(str(exc)), None))
 
     def finish_auto(self,repo,epoch,review,result,error,history=None):
         self.auto_running=False
