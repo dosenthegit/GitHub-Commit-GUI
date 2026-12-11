@@ -1,0 +1,107 @@
+name: Build and verify desktop packages
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgtk-3-0 libfuse2 libxss1
+          python -m pip install -r requirements-build.txt
+      - name: Regression tests
+        run: xvfb-run -a -s '-screen 0 1600x1000x24' python -m unittest -v
+      - name: Build and smoke-test bundled executable
+        run: xvfb-run -a python scripts/build.py
+      - name: Build Debian and AppImage packages
+        run: |
+          curl --fail --location --retry 3 https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" bash scripts/package_linux.sh frozen
+          dpkg-deb --info dist/GitHubCommitGUI-Linux-amd64.deb
+          mkdir -p "$RUNNER_TEMP/deb-test"
+          dpkg-deb -x dist/GitHubCommitGUI-Linux-amd64.deb "$RUNNER_TEMP/deb-test"
+          xvfb-run -a "$RUNNER_TEMP/deb-test/usr/bin/github-commit-gui" --smoke-test
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a dist/GitHubCommitGUI-Linux-x64.AppImage --smoke-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: |
+            dist/GitHubCommitGUI-Linux-amd64.deb
+            dist/GitHubCommitGUI-Linux-x64.AppImage
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install build tools
+        run: python -m pip install -r requirements-build.txt
+      - name: Regression tests
+        run: python -m unittest -v
+      - name: Build and smoke-test bundled executable
+        run: python scripts/build.py
+      - name: Build and test per-user installer
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          $version = python -c "from platform_support import VERSION; print(VERSION)"
+          & $iscc "/DAppVersion=$version" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'GitHub Commit GUI test'
+          $install = Start-Process -FilePath 'dist/GitHubCommitGUI-Windows-x64-Setup.exe' -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$installDir`"") -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw 'Installation failed' }
+          $app = Start-Process -FilePath (Join-Path $installDir 'GitHubCommitGUI.exe') -ArgumentList '--smoke-test' -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw 'Installed executable smoke test failed' }
+          $uninstall = Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          if ($uninstall.ExitCode -ne 0) { throw 'Uninstall failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/GitHubCommitGUI-Windows-x64.exe
+            dist/GitHubCommitGUI-Windows-x64-Setup.exe
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify tag matches source version
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(python -c 'from platform_support import VERSION; print(VERSION)')"
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Check release inventory and generate checksums
+        run: python scripts/checksums.py release
+      - name: Create draft release for manual approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --draft --title "GitHub Commit GUI $GITHUB_REF_NAME" --generate-notes

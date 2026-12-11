@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GitHub Commit GUI
+Comment=Review, commit and publish Git changes
+Exec=github-commit-gui
+Icon=github-commit-gui
+Terminal=false
+Categories=Development;RevisionControl;
+StartupNotify=true
