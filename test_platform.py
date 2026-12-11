@@ -57,11 +57,13 @@ class PlatformTests(unittest.TestCase):
 
     @patch('platform_support.urllib.request.build_opener')
     def test_release_check_without_credentials(self, opener):
+        current = p.version_tuple(p.VERSION)
+        next_version = f'v{current[0]}.{current[1]}.{current[2] + 1}'
         response = opener.return_value.open.return_value.__enter__.return_value
-        response.read.return_value = json.dumps({'tag_name':'v2.6.0','draft':False,'prerelease':False}).encode()
+        response.read.return_value = json.dumps({'tag_name':next_version,'draft':False,'prerelease':False}).encode()
         with patch.dict(os.environ, {'GH_TOKEN':'test-secret'}):
             tag, newer, url = p.check_release('example/project')
-        self.assertEqual((tag,newer,url), ('v2.6.0',True,'https://github.com/example/project/releases/tag/v2.6.0'))
+        self.assertEqual((tag,newer,url), (next_version,True,f'https://github.com/example/project/releases/tag/{next_version}'))
         request = opener.return_value.open.call_args.args[0]
         self.assertEqual(request.full_url,'https://api.github.com/repos/example/project/releases/latest')
         self.assertIsNone(request.get_header('Authorization'))
