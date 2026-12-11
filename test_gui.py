@@ -4,6 +4,7 @@ These are deliberately skipped when Linux has no DISPLAY. Headless controller
 tests live separately in test_workspace_controller.py and do not claim to
 validate rendering, actual Tk bindings, dialogs or native desktop behavior.
 """
+import gc
 import os
 import tempfile
 import time
@@ -20,9 +21,14 @@ from workspace import path_id
                      'Real GUI tests require a native desktop or DISPLAY/Xvfb')
 class GuiTests(unittest.TestCase):
     def setUp(self):
+        self.root = None
+        self.app = None
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.env = patch.dict(os.environ, {'XDG_CONFIG_HOME': self.tmp.name})
         self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.release_gui)
         self.path = Path(self.tmp.name) / 'project'
         self.path.mkdir()
         self.git('init', '-b', 'main')
@@ -42,10 +48,33 @@ class GuiTests(unittest.TestCase):
         self.app.navigate('workspace')
         self.root.update()
 
-    def tearDown(self):
-        self.app.close()
-        self.env.stop()
-        self.tmp.cleanup()
+    def release_gui(self):
+        # Destroying Tk widgets alone does not release the Python interpreter
+        # graph. Keep it on this thread until workers stop, then collect cycles
+        # here instead of leaving them for a later headless test's worker GC.
+        root, app = self.root, self.app
+        if root is None:
+            return
+        try:
+            if app is None:
+                root.destroy()
+            else:
+                with patch('github_commit_gui.messagebox.askyesno', return_value=True), \
+                        patch('github_commit_gui.messagebox.showinfo'), \
+                        patch('github_commit_gui.messagebox.showwarning'), \
+                        patch('github_commit_gui.messagebox.showerror'):
+                    app.close()
+                    deadline = time.monotonic() + 15
+                    while not getattr(app, '_closed', False) or app.active_workers():
+                        self.assertLess(time.monotonic(), deadline,
+                                        'GUI shutdown did not finish before fixture cleanup')
+                        root.update()
+                        time.sleep(.005)
+        finally:
+            self.app = None
+            self.root = None
+            app = root = None
+            gc.collect()
 
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.path), *args], stderr=subprocess.STDOUT).decode().strip()
@@ -57,6 +86,15 @@ class GuiTests(unittest.TestCase):
             time.sleep(.02)
         self.root.update()
         self.assertFalse(self.app.busy)
+
+    def wait_for(self, predicate):
+        """Advisory background reads do not own the foreground busy state."""
+        deadline = time.monotonic() + 25
+        while not predicate() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.02)
+        self.root.update()
+        self.assertTrue(predicate(), 'Expected background UI result did not arrive')
 
     def buttons(self, widget):
         for child in widget.winfo_children():
@@ -157,7 +195,9 @@ class GuiTests(unittest.TestCase):
         from account import Account
         a=self.app
         with patch('github_commit_gui.detect_account',return_value=Account('cli','sample-user','verified')) as detect:
-            a.startup_auth(); self.wait(); detect.assert_called_once()
+            a.startup_auth()
+            self.wait_for(lambda: a.account.name == 'sample-user')
+            detect.assert_called_once()
         self.assertIn('sample-user',a.auth.get())
         self.assertTrue(a.login_btn.instate(['disabled']))
         self.assertTrue(a.logout_btn.instate(['!disabled']))
@@ -173,6 +213,37 @@ class GuiTests(unittest.TestCase):
         a.apply_account(Account('ssh','ssh-user'))
         self.assertTrue(a.logout_btn.instate(['disabled']))
         self.assertIn('SSH',a.auth.get())
+
+    def test_workflow_access_has_one_control_and_preserves_workspace_draft(self):
+        from account import Account
+        a = self.app
+        a.set_selected({'.hidden'})
+        a.message.insert('1.0', 'Keep this commit draft')
+        initial = Account('cli', 'sample-user', 'Verified account', ('repo',))
+        enabled = Account('cli', 'sample-user', 'Verified scopes', ('repo', 'workflow'))
+        with patch('github_commit_gui.env_token', return_value=''):
+            a.apply_account(initial)
+            a.navigate('account'); self.root.update()
+            controls = [button for button in self.buttons(self.root)
+                        if button.cget('text') == 'Enable workflow access…']
+            self.assertEqual(controls, [a.workflow_btn])
+            self.assertTrue(a.workflow_btn.winfo_viewable())
+            self.assertTrue(a.workflow_btn.instate(['!disabled']))
+            self.assertIn('missing', a.workflow_state.get().casefold())
+            with patch.object(a, 'gh'), \
+                    patch('github_commit_gui.messagebox.askyesno', return_value=True), \
+                    patch('github_commit_gui.messagebox.showinfo') as info, \
+                    patch('github_commit_gui.messagebox.showerror', side_effect=AssertionError('unexpected error')), \
+                    patch('github_commit_gui.refresh_workflow_access', return_value=(enabled, '')) as refresh:
+                a.workflow_btn.invoke(); self.wait()
+            refresh.assert_called_once()
+            self.assertEqual(refresh.call_args.args[0], initial)
+            info.assert_called_once()
+            self.assertIn('Enabled', a.workflow_state.get())
+            self.assertTrue(a.workflow_btn.instate(['disabled']))
+            self.assertEqual(a.message.get('1.0', 'end-1c'), 'Keep this commit draft')
+            self.assertEqual(a.selected, {'.hidden'})
+            self.assertEqual(a.current_page, 'account')
 
     def test_history(self):
         a=self.app
@@ -464,6 +535,75 @@ class GuiTests(unittest.TestCase):
         self.assertTrue(a.status_available)
         self.assertTrue(a.select_all_btn.instate(['!disabled']))
         self.assertEqual(a.message.get('1.0', 'end-1c'), 'Preserve me')
+
+    def test_workspace_status_card_follows_publish_without_duplicate_statusbar(self):
+        a = self.app
+        publish = a.push_btn.master.master
+        self.root.update_idletasks()
+        self.assertIs(a.workspace_status_card.master, publish.master)
+        self.assertGreaterEqual(a.workspace_status_card.winfo_y(),
+                                publish.winfo_y() + publish.winfo_height())
+        self.assertFalse(a.statusbar.winfo_manager())
+        a.navigate('repositories'); self.root.update_idletasks()
+        self.assertTrue(a.statusbar.winfo_manager())
+        a.navigate('workspace'); self.root.update_idletasks()
+        self.assertFalse(a.statusbar.winfo_manager())
+
+    def test_workspace_status_wraps_and_keeps_draft_across_themes(self):
+        a = self.app
+        a.set_selected({'.hidden'})
+        a.message.insert('1.0', 'Preserve this draft')
+        self.root.geometry('1200x720')
+        self.root.update()
+        for theme in ('Light', 'Midnight', 'Dark'):
+            a.set_theme(theme)
+            self.root.update_idletasks()
+            self.assertTrue(a.workspace_status_card.winfo_manager())
+            self.assertGreater(a.workspace_status_card.winfo_height(), 100)
+            self.assertLessEqual(int(a.workspace_detail.cget('wraplength')),
+                                 a.workspace_status_card.winfo_width())
+            self.assertIn('local', a.workspace_refresh.cget('text').lower())
+            self.assertEqual(a.message.get('1.0', 'end-1c'), 'Preserve this draft')
+            self.assertEqual(a.selected, {'.hidden'})
+
+    def test_checks_default_on_and_persist_independently_across_restart(self):
+        from github_commit_gui import load_settings
+        a = self.app
+        self.assertEqual(a.check_options(), (True, True))
+        a.exact_review_toggle.invoke()
+        self.assertEqual(a.check_options(), (False, True))
+        self.assertIs(load_settings()['exact_review'], False)
+        self.assertIs(load_settings()['safety_checks'], True)
+        a.safety_checks_toggle.invoke()
+        self.assertEqual(a.check_options(), (False, False))
+        other_root = tk.Toplevel(self.root)
+        other = App(other_root, auto_auth=False)
+        try:
+            self.assertEqual(other.check_options(), (False, False))
+        finally:
+            other.close()
+
+    def test_file_review_with_safety_off_is_labelled_and_never_approved_as_scanned(self):
+        a = self.app
+        a.safety_checks_toggle.invoke()
+        a.set_selected({'.env'})
+        a.message.insert('1.0', 'Keep this draft')
+        a.preview(); self.wait()
+        dlg = self.review_dialog()
+        self.assertFalse(dlg.safety_checked)
+        labels = [dlg.review_tabs.tab(tab, 'text') for tab in dlg.review_tabs.tabs()]
+        self.assertIn('Safety (off)', labels)
+        self.assertNotIn('Safety (0)', labels)
+        self.assertIn('disabled', a.findings_text((), checked=False))
+        self.assertNotIn('No supported secret patterns', a.findings_text((), checked=False))
+        self.approve_review()
+        self.assertFalse(a.review.safety_checked)
+        self.assertIn('Safety checks off', a.review_summary.get())
+        self.assertNotIn('warnings checked', a.review_summary.get())
+        a.safety_checks_toggle.invoke()
+        self.assertIsNone(a.review)
+        self.assertEqual(a.selected, {'.env'})
+        self.assertEqual(a.message.get('1.0', 'end-1c'), 'Keep this draft')
 
 
 if __name__ == '__main__':

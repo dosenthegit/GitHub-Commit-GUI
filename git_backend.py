@@ -9,6 +9,7 @@ import time
 import signal
 import stat
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, replace as dc_replace
 from pathlib import Path, PurePosixPath
 from platform_support import external_env, process_options, stop_process, external_command
@@ -25,6 +26,87 @@ MAX_PUSH_BLOBS = 20000
 
 class GitError(RuntimeError):
     pass
+
+
+class GitCancelled(GitError):
+    """The current worker operation was stopped at a cancellable boundary."""
+
+
+_operations = threading.local()
+
+
+@contextmanager
+def operation(cancel_event, progress=None, timeout=None):
+    """Set this worker's cancellation token, progress sink and total time budget.
+
+    Nested contexts replace, rather than inherit, all three values. In particular,
+    ``operation(None, timeout=10)`` permits bounded outcome verification after a
+    successful or interrupted mutation. Nothing is checked on context exit: a
+    late click on Cancel must not turn a completed commit/push into a failure.
+    """
+    if timeout is not None and (isinstance(timeout, bool) or timeout <= 0):
+        raise ValueError('Operation timeout must be a positive number or None.')
+    previous = getattr(_operations, 'current', None)
+    state = (cancel_event, progress, None if timeout is None else time.monotonic() + timeout)
+    _operations.current = state
+    try:
+        yield
+    finally:
+        _operations.current = previous
+
+
+def check_operation():
+    """Check before starting work and between bounded chunks of local scanning."""
+    current = getattr(_operations, 'current', None)
+    if current is None:
+        return
+    cancel_event, _, deadline = current
+    if cancel_event is not None and cancel_event.is_set():
+        raise GitCancelled('Operation cancelled. Check repository status before retrying an interrupted write.')
+    if deadline is not None and time.monotonic() >= deadline:
+        raise GitError('Operation timed out. Check repository status before retrying an interrupted write.')
+
+
+def _progress(message):
+    current = getattr(_operations, 'current', None)
+    if current is not None and current[1] is not None:
+        # A display callback must not change the outcome of a Git operation.
+        try:
+            current[1](safe_output(message))
+        except Exception:
+            pass
+
+
+def _progress_sink():
+    """Capture the worker's sink before a pipe-reader thread is started."""
+    current = getattr(_operations, 'current', None)
+    callback = current[1] if current is not None else None
+    def report(message):
+        if callback is not None:
+            try:
+                callback(safe_output(message))
+            except Exception:
+                pass
+    return report
+
+
+def transport_env(env=None):
+    """Repository-safe environment for noninteractive background Git commands.
+
+    Explicit SSH commands/proxies and certificate locations remain supported.
+    Git invocations must also pass ``-c core.askPass=`` so a configured askpass
+    helper cannot open a hidden prompt. This does not disable hooks or signing.
+    """
+    supplied = os.environ if env is None else env
+    preserved = {'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH'}
+    result = {key: value for key, value in supplied.items()
+              if not key.startswith('GIT_') or key in preserved}
+    result.pop('SSH_ASKPASS', None)
+    result.update(GIT_TERMINAL_PROMPT='0', SSH_ASKPASS_REQUIRE='never',
+                  GCM_INTERACTIVE='Never', GH_PROMPT_DISABLED='1',
+                  GIT_LITERAL_PATHSPECS='1', GIT_OPTIONAL_LOCKS='0',
+                  GIT_NO_REPLACE_OBJECTS='1', LC_ALL='C')
+    return result
 
 
 def clean_text(data):
@@ -110,30 +192,102 @@ def _terminate_tree(process, job):
             pass
 
 
+def _pipe_chunks(pipe, stopped):
+    """Poll a pipe without an indefinitely blocked reader on either desktop OS."""
+    fd = pipe.fileno()
+    if os.name == 'nt':
+        # Windows select() accepts sockets only; PeekNamedPipe also supports
+        # anonymous pipes and tells us exactly how much os.read can consume.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        peek = kernel.PeekNamedPipe
+        peek.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                         ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        peek.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(fd)
+        available = wintypes.DWORD()
+        while not stopped.is_set():
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 232):  # ERROR_BROKEN_PIPE / ERROR_NO_DATA
+                    return
+                raise ctypes.WinError(error)
+            if not available.value:
+                stopped.wait(.01)
+                continue
+            chunk = os.read(fd, min(65536, available.value))
+            if not chunk:
+                return
+            yield chunk
+    else:
+        import select
+        while not stopped.is_set():
+            readable, _, _ = select.select([fd], [], [], .05)
+            if not readable:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return
+            yield chunk
+
+
+def _interrupt_pipe_io(threads):
+    """Release a Windows stdin writer if its reader outlived the Git process."""
+    if os.name != 'nt':
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+    kernel.CancelSynchronousIo.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    for worker in threads:
+        if worker.is_alive() and worker.native_id is not None:
+            handle = kernel.OpenThread(0x0001, False, worker.native_id)  # THREAD_TERMINATE
+            if handle:
+                try:
+                    kernel.CancelSynchronousIo(handle)
+                finally:
+                    kernel.CloseHandle(handle)
+
+
 def _execute(args, cwd=None, env=None, data=None, timeout=120,
              max_output=MAX_COMMAND_OUTPUT, truncate=False, on_line=None):
-    """Bound process lifetime, output memory and inherited-pipe lifetime together."""
+    """Bound process lifetime, output memory and inherited-pipe lifetime together.
+
+    Git's exit code is authoritative. A background hook may inherit the pipes
+    after Git exits; close our ends after a short drain without killing that
+    successful hook's background work or waiting until the command timeout.
+    """
+    check_operation()
     env = dict(external_env(env), LC_ALL='C')
     process = subprocess.Popen(external_command(args), cwd=cwd, env=env,
                                stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE if on_line is None else subprocess.STDOUT,
+                               bufsize=0,
                                **process_options(streaming=True))
     job = _WindowsJob(process)
     buffers = [bytearray(), bytearray()]
     truncated = [False, False]
     failures = []
+    stopped = threading.Event()
 
     def read_pipe(pipe, number):
         pending = b''
         received = 0
         private_block = False
         long_line = False
+        previous_cr = False
         begin_key = re.compile(r'-----BEGIN (?:(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----')
         end_key = re.compile(r'-----END (?:(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----')
 
         def emit(line):
             nonlocal private_block
-            text = clean_text(line.rstrip(b'\r'))
+            text = clean_text(line)
             if private_block:
                 end = end_key.search(text)
                 if end is None:
@@ -148,10 +302,7 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
             on_line(safe_output(text))
 
         try:
-            while True:
-                chunk = os.read(pipe.fileno(), 65536)
-                if not chunk:
-                    break
+            for chunk in _pipe_chunks(pipe, stopped):
                 received += len(chunk)
                 if received > max_output:
                     truncated[number] = True
@@ -161,15 +312,23 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
                         buffers[number].extend(chunk[:remaining])
                 else:
                     if long_line:
-                        boundary = chunk.find(b'\n')
-                        if boundary < 0:
+                        boundary = re.search(rb'[\r\n]', chunk)
+                        if boundary is None:
                             continue
-                        chunk = chunk[boundary + 1:]
+                        previous_cr = chunk[boundary.start():boundary.end()] == b'\r'
+                        chunk = chunk[boundary.end():]
                         long_line = False
                     pending += chunk
-                    while b'\n' in pending:
-                        end = pending.find(b'\n')
-                        line, pending = pending[:end], pending[end + 1:]
+                    while True:
+                        boundary = re.search(rb'[\r\n]', pending)
+                        if boundary is None:
+                            break
+                        line, separator = pending[:boundary.start()], pending[boundary.start():boundary.end()]
+                        pending = pending[boundary.end():]
+                        if previous_cr and separator == b'\n' and not line:
+                            previous_cr = False
+                            continue
+                        previous_cr = separator == b'\r'
                         if len(line) > 65536:
                             if begin_key.search(clean_text(line)):
                                 private_block = end_key.search(clean_text(line)) is None
@@ -185,7 +344,8 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
             if on_line is not None and pending:
                 emit(pending)
         except Exception as exc:
-            failures.append(exc)
+            if not stopped.is_set():
+                failures.append(exc)
         finally:
             pipe.close()
 
@@ -198,11 +358,26 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
     if data is not None:
         def write_input():
             try:
-                process.stdin.write(data)
+                fd = process.stdin.fileno()
+                if os.name != 'nt':
+                    import select
+                    os.set_blocking(fd, False)
+                remaining = memoryview(data)
+                while remaining and not stopped.is_set():
+                    if os.name != 'nt':
+                        _, writable, _ = select.select([], [fd], [], .05)
+                        if not writable:
+                            continue
+                    try:
+                        count = os.write(fd, remaining[:65536])
+                    except BlockingIOError:
+                        continue
+                    remaining = remaining[count:]
             except BrokenPipeError:
                 pass
             except Exception as exc:
-                failures.append(exc)
+                if not stopped.is_set():
+                    failures.append(exc)
             finally:
                 try:
                     process.stdin.close()
@@ -213,6 +388,8 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
         threads.append(worker)
     deadline = time.monotonic() + timeout
     error = None
+    exited_at = None
+    inherited_pipes_closed = False
     try:
         while process.poll() is None or any(t.is_alive() for t in threads):
             if failures:
@@ -221,14 +398,35 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
             if any(truncated) and not truncate:
                 error = GitError('Git command output exceeded the safety limit. Narrow the selection or inspect this repository in a terminal.')
                 break
-            if time.monotonic() >= deadline:
-                error = GitError(f'Command timed out after {timeout} s. Process-tree termination was requested. Check Git status before retrying.')
-                break
-            time.sleep(.005)
+            if process.poll() is None:
+                if time.monotonic() >= deadline:
+                    error = GitError(f'Command timed out after {timeout} s. Process-tree termination was requested. Check Git status before retrying.')
+                    break
+                try:
+                    check_operation()
+                except GitError as exc:
+                    error = exc
+                    break
+            else:
+                if exited_at is None:
+                    exited_at = time.monotonic()
+                if time.monotonic() - exited_at >= .3:
+                    inherited_pipes_closed = True
+                    stopped.set()
+                    break
+            time.sleep(.01)
         if error is not None:
             _terminate_tree(process, job)
-            for worker in threads:
-                worker.join(timeout=.25)
+            stopped.set()
+        if stopped.is_set():
+            # Repeated cancellation also covers the narrow race between a
+            # Windows writer testing the stop flag and entering WriteFile.
+            stop_deadline = time.monotonic() + .5
+            while any(t.is_alive() for t in threads) and time.monotonic() < stop_deadline:
+                _interrupt_pipe_io(threads)
+                for worker in threads:
+                    worker.join(timeout=.02)
+        if error is not None:
             try:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -239,10 +437,14 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
             raise GitError('Could not read the Git command output.')
         result = subprocess.CompletedProcess(args, process.wait(), bytes(buffers[0]), bytes(buffers[1]))
         result.stdout_truncated, result.stderr_truncated = truncated
+        result.inherited_pipes_closed = inherited_pipes_closed
         if any(truncated) and not truncate:
             raise GitError('Git command output exceeded the safety limit. Narrow the selection.')
         return result
     finally:
+        stopped.set()
+        if process.poll() is None:
+            _terminate_tree(process, job)
         job.close(terminate=error is not None)
 
 
@@ -297,6 +499,8 @@ class Review:
     findings: tuple = ()
     patch_truncated: bool = False
     author: tuple = ()
+    safety_checked: bool = True
+    details_prepared: bool = True
 
 
 @dataclass(frozen=True)
@@ -309,6 +513,7 @@ class RemoteReview:
     commits: str
     files: str = ''
     findings: tuple = ()
+    safety_checked: bool = True
 
 
 def change_kind(change):
@@ -329,6 +534,7 @@ def _raw_records(data):
     records = []
     i = 0
     while i < len(tokens):
+        check_operation()
         header = tokens[i].lstrip(b'\n')
         i += 1
         if not header:
@@ -352,6 +558,14 @@ def _block_findings(findings, action):
         raise GitError(f'{action} blocked by the safety check.\n\n' + '\n'.join(lines))
 
 
+def _bool_option(value, name):
+    # Only an explicit Boolean opt-out may disable a check. Strings, null and
+    # integers from a malformed caller must not silently become policy choices.
+    if type(value) is not bool:
+        raise GitError(f'{name} must be True or False.')
+    return value
+
+
 
 class Repository:
     def __init__(self, path):
@@ -361,10 +575,7 @@ class Repository:
         match = re.match(r'git version (\d+)\.(\d+)', version)
         if not match or tuple(map(int, match.groups())) < (2, 29):
             raise GitError('Git 2.29 or newer is required. Update Git using Settings > System dependencies, then restart the app.')
-        # Do not inherit a caller's alternate index/worktree or injected config.
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') or k in ('GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'GIT_SSL_CAINFO', 'GIT_SSL_CAPATH')}
-        self.env.update(GIT_TERMINAL_PROMPT='0', GIT_LITERAL_PATHSPECS='1', GIT_OPTIONAL_LOCKS='0',
-                        GIT_NO_REPLACE_OBJECTS='1', LC_ALL='C')
+        self.env = transport_env()
         self.root = os.path.abspath(path)
         self.root = os.fsdecode(self.git('rev-parse', '--show-toplevel').stdout.rstrip(b'\r\n'))
         self.commit_mismatch_head = ''
@@ -374,7 +585,7 @@ class Repository:
         env = self.env.copy()
         if index is not None:
             env['GIT_INDEX_FILE'] = str(index)
-        return run(['git', '--no-pager', '-c', 'color.ui=false', *args], self.root, env, data,
+        return run(['git', '--no-pager', '-c', 'color.ui=false', '-c', 'core.askPass=', *args], self.root, env, data,
                    allowed, timeout, max_output, truncate)
 
     def head(self):
@@ -392,9 +603,12 @@ class Repository:
 
     def ensure_ready(self, require_branch=True):
         if require_branch: self.branch()
+        # All these operation markers belong to the private Git directory,
+        # including in linked worktrees. Resolve it once, not once per marker.
+        git_dir = os.fsdecode(self.git('rev-parse', '--absolute-git-dir').stdout.rstrip(b'\r\n'))
         for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'):
-            p = os.fsdecode(self.git('rev-parse', '--git-path', marker).stdout.rstrip(b'\r\n'))
-            if os.path.exists(os.path.join(self.root, p)):
+            check_operation()
+            if os.path.exists(os.path.join(git_dir, marker)):
                 raise GitError('A merge, rebase, bisect or other Git operation is in progress. Complete it first.')
         if self.git('ls-files', '-u', '-z').stdout:
             raise GitError('There are unresolved merge conflicts.')
@@ -413,7 +627,10 @@ class Repository:
     def info(self):
         try:
             branch = self.branch()
+        except GitCancelled:
+            raise
         except GitError:
+            check_operation()
             branch = '(detached HEAD)'
         remote = self.git('remote', 'get-url', '--push', '--all', 'origin', allowed=(0, 2, 128))
         remote = clean_text(remote.stdout).strip() if remote.returncode == 0 else ''
@@ -442,6 +659,7 @@ class Repository:
             return (raw,)
         stamps = []
         for path in sorted(paths):
+            check_operation()
             try:
                 st = os.lstat(os.path.join(self.root, path))
                 stamps.append((path, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
@@ -461,7 +679,10 @@ class Repository:
                          and (review.mode == 'staged' or not info[3])
                          and (not review.author or review.author == author)
                          and review.stamp == self.review_stamp(review.paths,review.mode))
+            except GitCancelled:
+                raise
             except (GitError,OSError):
+                check_operation()
                 valid = False
         return info,head,author,valid
 
@@ -489,6 +710,7 @@ class Repository:
         output = self.git('cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)', data=payload).stdout
         sizes = {}
         for line in output.splitlines():
+            check_operation()
             parts = line.split()
             if len(parts) != 3 or parts[1] != b'blob' or not parts[2].isdigit():
                 raise GitError('A reviewed Git blob is missing or could not be verified.')
@@ -499,9 +721,12 @@ class Repository:
 
     def scan_records(self, records, outgoing=False, budget=None):
         """Scan exact post-change blobs; paths in older outgoing commits are included."""
+        check_operation()
+        _progress('Checking files for sensitive content...')
         references = {}
         findings = []
         for path, old_mode, mode, old_oid, oid, status in records:
+            check_operation()
             if not oid.strip('0') or status == 'D':
                 continue
             if mode not in ('100644', '100755', '120000'):
@@ -518,6 +743,7 @@ class Repository:
 
         def inspect(oid, data):
             for path, mode in sorted(references[oid]):
+                check_operation()
                 for finding in scan_blob(path, data, size=sizes[oid], mode=mode):
                     if outgoing:
                         finding = dc_replace(finding, message=f'Outgoing blob {oid[:12]}: {finding.message}')
@@ -532,6 +758,7 @@ class Repository:
             output = self.git('cat-file', '--batch', data=payload).stdout
             offset = 0
             for oid in batch:
+                check_operation()
                 end = output.find(b'\n', offset)
                 expected = f'{oid} blob {sizes[oid]}'.encode('ascii')
                 if end < 0 or output[offset:end] != expected:
@@ -546,6 +773,7 @@ class Repository:
             batch, budget = [], 0
 
         for oid in sorted(references):
+            check_operation()
             size = sizes[oid]
             if size > MAX_GIT_BLOB_BYTES:
                 flush()
@@ -560,6 +788,7 @@ class Repository:
                 batch.append(oid)
                 budget += size
         flush()
+        check_operation()
         # A file version can appear in more than one parent diff of a merge.
         return tuple(dict.fromkeys(findings)), sizes
 
@@ -656,7 +885,10 @@ class Repository:
             if parent_fd is not None:
                 os.close(parent_fd)
 
-    def index_review(self, head, branch, paths, index=None, mode='selected'):
+    def index_review(self, head, branch, paths, index=None, mode='selected', *, safety_checks=True, details=True, include_patch=True):
+        _bool_option(safety_checks, 'Safety checks')
+        _bool_option(details, 'Review details')
+        _bool_option(include_patch, 'Combined review patch')
         self.check_gitlinks(index)
         actual = self.index_paths(index)
         if not actual: raise GitError('No changes to commit in this selection.')
@@ -670,37 +902,60 @@ class Repository:
                                        '--no-ext-diff', '--no-textconv', base, tree).stdout)
         if {record[0] for record in records} != set(actual):
             raise GitError('The reviewed tree does not match the selected paths. Review again.')
-        findings, sizes = self.scan_records(records)
+        if safety_checks:
+            findings, sizes = self.scan_records(records)
+        else:
+            findings, sizes = (), {}
+        if not details:
+            return Review(self.root, head, branch, actual, tree,
+                          f'{len(actual)} file(s) prepared for commit.', '', mode,
+                          findings=findings, author=self.effective_author(),
+                          safety_checked=safety_checks, details_prepared=False)
+        if not safety_checks:
+            # Size metadata belongs to the optional detailed preview. It is not
+            # a content scan or an oversized-file blocker when checks are off.
+            sizes = self.blob_sizes(record[4] for record in records if record[5] != 'D')
         stats = {}
         raw_stats = self.git('-c', f'core.bigFileThreshold={MAX_SCAN_BYTES}', 'diff', '--ignore-submodules=none', '--numstat', '-z',
                              '--no-renames', '--no-ext-diff', '--no-textconv', base, tree).stdout
         for entry in raw_stats.split(b'\0'):
+            check_operation()
             if entry:
                 added, deleted, name = entry.split(b'\t', 2)
                 stats[os.fsdecode(name)] = (None if added == b'-' else int(added), None if deleted == b'-' else int(deleted))
         files = []
         for path, old_mode, new_mode, old_oid, oid, status in records:
+            check_operation()
             additions, deletions = stats.get(path, (0, 0))
             files.append(ReviewFile(path, status, additions, deletions, additions is None or deletions is None,
                                     sizes.get(oid, 0), new_mode if status != 'D' else old_mode))
-            if additions is None or deletions is None:
+            if safety_checks and (additions is None or deletions is None):
                 findings += (SafetyFinding(path, 'warning', 'binary-diff', 'Git renders this change as binary or too large for a text diff. Inspect the file contents separately.'),)
         summary_result = self.git('diff', '--ignore-submodules=none', '--stat', '--summary', '--no-renames', '--no-ext-diff', '--no-textconv', base, tree,
                                   max_output=MAX_FILE_PATCH, truncate=True)
         summary = clean_text(summary_result.stdout)
         if summary_result.stdout_truncated:
             summary += '\n[Summary truncated. Use the complete reviewed file list.]\n'
-        if any(f.size > MAX_GIT_BLOB_BYTES for f in files):
-            patch, truncated = 'Combined diff not rendered: a selected blob exceeds 100 MiB. Check the Safety findings and individual files.', True
+        if not include_patch:
+            # The GUI uses the exact file list and lazy per-file diffs. Avoid
+            # rendering a second, combined diff that it never displays.
+            patch, truncated = '', False
+        elif any(f.size > MAX_GIT_BLOB_BYTES for f in files):
+            patch, truncated = 'Combined diff not rendered: a selected blob exceeds the preview size limit. Inspect individual files or an external diff.', True
         else:
             patch, truncated = self.diff_text(base, tree, limit=MAX_REVIEW_PATCH)
-        if truncated:
+        if safety_checks and truncated:
             findings += (SafetyFinding('', 'warning', 'diff-truncated', 'The combined diff is incomplete. Inspect individual files or a full external diff before approving.'),)
         return Review(self.root, head, branch, actual, tree, summary, patch, mode,
                       files=tuple(files), findings=findings, patch_truncated=truncated,
-                      author=self.effective_author())
+                      author=self.effective_author(), safety_checked=safety_checks,
+                      details_prepared=True)
 
-    def preview_staged(self):
+    def preview_staged(self, *, safety_checks=True, details=True, include_patch=True):
+        _bool_option(safety_checks, 'Safety checks')
+        _bool_option(details, 'Review details')
+        _bool_option(include_patch, 'Combined review patch')
+        _progress('Preparing the exact staged changes...')
         self.ensure_ready()
         head, branch = self.head(), self.branch()
         # Copy the exact staged tree to an isolated index; never stage worktree content.
@@ -711,12 +966,17 @@ class Repository:
         with tempfile.TemporaryDirectory(prefix='git-staged-review-') as tmp:
             index = Path(tmp) / 'index'
             self.git('read-tree', tree, index=index)
-            review = self.index_review(head, branch, paths, index, 'staged')
+            review = self.index_review(head, branch, paths, index, 'staged',
+                                       safety_checks=safety_checks, details=details, include_patch=include_patch)
         if self.head() != head or self.branch() != branch or clean_text(self.git('write-tree').stdout).strip() != tree or self.review_stamp(paths,'staged')!=stamp:
             raise GitError('Index or branch changed during review. Try again.')
         return dc_replace(review, stamp=stamp)
 
-    def preview(self, paths):
+    def preview(self, paths, *, safety_checks=True, details=True, include_patch=True):
+        _bool_option(safety_checks, 'Safety checks')
+        _bool_option(details, 'Review details')
+        _bool_option(include_patch, 'Combined review patch')
+        _progress('Preparing the exact selected changes...')
         self.ensure_ready()
         self.ensure_clean_index()
         paths = tuple(dict.fromkeys(paths))
@@ -731,7 +991,8 @@ class Repository:
             index = Path(tmp) / 'index'
             self.git('read-tree', head or '--empty', index=index)
             self.add_paths(paths, index)
-            review = self.index_review(head, branch, paths, index)
+            review = self.index_review(head, branch, paths, index,
+                                       safety_checks=safety_checks, details=details, include_patch=include_patch)
         if self.head() != head or self.branch() != branch or self.review_stamp(paths,'selected')!=stamp:
             raise GitError('HEAD, branch or files changed during review. Try again.')
         return dc_replace(review, stamp=stamp)
@@ -742,6 +1003,9 @@ class Repository:
         self.git('read-tree', self.head() or '--empty')
 
     def commit(self, review, message):
+        check_operation()
+        _progress('Verifying the approved changes before committing...')
+        safety_checks = _bool_option(review.safety_checked, 'Safety checks')
         if not message.strip():
             raise GitError('A commit message is required.')
         if '\x00' in message:
@@ -750,7 +1014,8 @@ class Repository:
             message_bytes = message.encode('utf-8')
         except UnicodeEncodeError:
             raise GitError('A commit message must contain valid Unicode text.') from None
-        _block_findings(scan_blob('Commit message', message_bytes), 'Commit')
+        if safety_checks:
+            _block_findings(scan_blob('Commit message', message_bytes), 'Commit')
         if review.root != self.root:
             raise GitError('The review belongs to a different repository.')
         self.ensure_ready()
@@ -761,36 +1026,89 @@ class Repository:
         # Check identity before modifying the real index.
         self.git('var', 'GIT_AUTHOR_IDENT'); self.git('var', 'GIT_COMMITTER_IDENT')
         if review.mode == 'staged':
-            fresh = self.preview_staged()
+            fresh = self.preview_staged(safety_checks=safety_checks, details=False)
         elif review.mode == 'selected':
             self.ensure_clean_index()
-            fresh = self.preview(review.paths)
+            fresh = self.preview(review.paths, safety_checks=safety_checks, details=False)
         else:
             raise GitError('Unknown review mode.')
         if fresh.tree != review.tree or set(fresh.paths) != set(review.paths):
             raise GitError('Files or the index changed since review. No commit was made. Review again.')
         if review.author and fresh.author != review.author:
             raise GitError('Git author identity changed during verification. Review again.')
-        _block_findings(fresh.findings, 'Commit')
+        if safety_checks:
+            _block_findings(fresh.findings, 'Commit')
         if review.mode == 'selected':
             self.ensure_clean_index()
             self.add_paths(review.paths)
         actual = clean_text(self.git('write-tree').stdout).strip()
         if actual != review.tree or self.head() != review.head or self.branch() != review.branch or (review.author and self.effective_author() != review.author):
             raise GitError('Index or branch changed while staging. No commit was made. Staged changes were left intact for safety.')
+        _progress('Creating the local commit; configured hooks and signing may run...')
         try:
             # Keep the draft out of process arguments and avoid Windows argv limits.
             result = self.git('commit', '--file=-', data=message_bytes)
         except GitError as exc:
-            raise GitError(f'{exc}\n\nCommit failed. Staged changes may remain; working files have not been reverted.') from exc
-        committed_tree = clean_text(self.git('rev-parse', 'HEAD^{tree}').stdout).strip()
-        parents = clean_text(self.git('rev-list', '--parents', '-n', '1', 'HEAD').stdout).split()
-        correct_parent = parents[1:] == ([review.head] if review.head else [])
+            # A post-commit hook can still be running after Git has written HEAD.
+            # Killing/losing that process does not undo the already-created commit.
+            # Ignore a late cancellation only for this bounded, read-only check.
+            try:
+                with operation(None, timeout=10):
+                    head, matches = self._commit_outcome(review)
+                    if matches:
+                        matches = self._interrupted_commit_identity(head, review.author or fresh.author, message_bytes)
+            except (GitError, OSError):
+                raise type(exc)(f'{exc}\n\nThe commit outcome could not be verified. Inspect Commit history and Workspace before retrying. Working files have not been reverted.') from exc
+            if not head or head == review.head:
+                raise type(exc)(f'{exc}\n\nNo new commit is visible on the current branch. Staged changes may remain; working files have not been reverted.') from exc
+            if not matches:
+                self.commit_mismatch_head = head
+                raise type(exc)(f'{exc}\n\nHEAD changed to {head[:12]}, but this could not be confirmed as the approved commit. Inspect Commit history and the current branch before retrying or pushing. Your draft should be kept.') from exc
+            output = (f'WARNING: Git reporting was interrupted: {safe_output(exc)}\n\n'
+                      f'A new local commit is present: {head[:12]}. Check Commit history before attempting another commit.')
+            output += '\nIts tree, parent, branch, author and message match the approved review.'
+            return output
         output = safe_output(result.stdout + result.stderr)
-        if committed_tree != review.tree or not correct_parent or self.branch() != review.branch:
-            self.commit_mismatch_head = self.head()
+        if getattr(result, 'inherited_pipes_closed', False):
+            output += '\nGit completed. Late output from a background hook was closed after Git exited.'
+        try:
+            with operation(None, timeout=10):
+                head, matches = self._commit_outcome(review)
+        except (GitError, OSError) as exc:
+            return output + '\nWARNING: Git completed the commit, but its final state could not be verified: ' + safe_output(exc) + '\nInspect Commit history before retrying or pushing.'
+        if not matches:
+            self.commit_mismatch_head = head
             output += '\nWARNING: A Git hook or concurrent Git process changed the commit contents or history. The commit already exists locally and was not reverted. Inspect git show HEAD before pushing.'
         return output
+
+    def _commit_outcome(self, review):
+        """Read current HEAD without inferring that every new commit is ours."""
+        head = self.head()
+        if not head or head == review.head:
+            return head, False
+        committed_tree = clean_text(self.git('rev-parse', head + '^{tree}').stdout).strip()
+        parents = clean_text(self.git('rev-list', '--parents', '-n', '1', head).stdout).split()
+        try:
+            branch = self.branch()
+        except GitError:
+            branch = ''
+        matches = (committed_tree == review.tree
+                   and parents[1:] == ([review.head] if review.head else [])
+                   and branch == review.branch)
+        return head, matches
+
+    def _interrupted_commit_identity(self, head, author, message):
+        # A concurrent Git client might have created a different commit while
+        # ours was interrupted. Only confirm completion when the user's message
+        # and reviewed author also match. Git stripspace models normal whitespace
+        # cleanup without assuming that a hook's rewritten message is ours.
+        raw = self.git('log', '--no-show-signature', '-1', '--format=%an%x00%ae%x00%B', head).stdout
+        parts = raw.split(b'\0', 2)
+        if len(parts) != 3 or tuple(clean_text(part) for part in parts[:2]) != tuple(author):
+            return False
+        actual = self.git('stripspace', data=parts[2]).stdout
+        expected = self.git('stripspace', data=message).stdout
+        return actual == expected
 
     def history(self, limit=100):
         if not self.head(): return []
@@ -816,7 +1134,7 @@ class Repository:
         self.ensure_ready(require_branch)
         if self.changes() or self.staged(): raise GitError('The working tree must be clean. Commit or resolve changes first.')
 
-    def switch_branch(self, branch, create=False):
+    def switch_branch(self, branch, create=False, *, refresh=True):
         self.require_clean_worktree(require_branch=False)
         if create:
             if not branch or branch.startswith('-') or branch.startswith('@'): raise GitError('Invalid branch name.')
@@ -825,13 +1143,17 @@ class Repository:
         else:
             if branch not in self.branches() or branch.startswith('-'): raise GitError('Select an existing local branch.')
             self.git('-c','submodule.recurse=false','switch','--no-overwrite-ignore','--',branch)
-        return self.info()
+        if refresh:
+            with operation(None, timeout=10):
+                return self.info()
 
     def sync_status(self):
         if not self.head(): return 'No commits yet'
         if self.git('remote','get-url','origin',allowed=(0,2,128)).returncode: return 'No origin configured'
         try: branch = self.branch()
-        except GitError: return 'Detached HEAD'
+        except GitError:
+            check_operation()
+            return 'Detached HEAD'
         remote_ref = f'refs/remotes/origin/{branch}'
         if self.git('show-ref','--verify','--quiet',remote_ref,allowed=(0,1)).returncode:
             return f'origin/{branch}: not fetched / new branch'
@@ -848,15 +1170,19 @@ class Repository:
             raise GitError('Origin must have exactly one '+('push-' if push else 'fetch-')+'URL. Configure or check origin under Repository.')
         return github_url(urls[0])
 
-    def fetch(self, on_line):
+    def fetch(self, on_line, *, refresh=True):
         url = self.remote_url()
-        stream(['git','fetch','--no-recurse-submodules','--no-tags','--no-prune-tags','--prune','--refmap=',
+        _progress('Fetching remote branch status...')
+        stream(['git','-c','core.askPass=','fetch','--progress','--no-recurse-submodules','--no-tags','--no-prune-tags','--prune','--refmap=',
                 '--',url,'+refs/heads/*:refs/remotes/origin/*'],on_line,self.root,self.env)
-        if self.remote_url() != url:
-            raise GitError('Origin changed during fetch. The fetched objects are safe, but recheck origin and refresh its branch status.')
-        return self.info()
+        if refresh:
+            with operation(None, timeout=10):
+                if self.remote_url() != url:
+                    on_line('WARNING: Origin changed during fetch. The fetched objects are safe; recheck origin before using remote branch status.')
+                return self.info()
 
     def remote_tip(self, url, branch):
+        _progress('Checking the remote branch...')
         ref = f'refs/heads/{branch}'
         result = self.git('ls-remote','--refs','--exit-code','--',url,ref,allowed=(0,2))
         if result.returncode == 2: return ''
@@ -870,7 +1196,10 @@ class Repository:
     def fetch_tip(self, url, branch):
         tip = self.remote_tip(url,branch)
         if tip and self.git('cat-file','-e',tip+'^{commit}',allowed=(0,1,128)).returncode:
-            self.git('fetch','--no-tags','--no-prune','--no-write-fetch-head','--no-recurse-submodules','--refmap=','--',url,f'refs/heads/{branch}')
+            _progress('Fetching objects needed to verify the remote branch...')
+            stream(['git','-c','core.askPass=','fetch','--progress','--no-tags','--no-prune','--no-write-fetch-head',
+                    '--no-recurse-submodules','--refmap=','--',url,f'refs/heads/{branch}'],
+                   _progress_sink(),self.root,self.env)
         if tip and self.git('cat-file','-e',tip+'^{commit}',allowed=(0,1,128)).returncode:
             raise GitError('Remote changed during verification. Try again.')
         return tip
@@ -895,6 +1224,7 @@ class Repository:
         return text
 
     def outgoing_findings(self, head, base):
+        _progress('Checking outgoing commits for sensitive content...')
         if clean_text(self.git('rev-parse', '--is-shallow-repository').stdout).strip() == 'true':
             raise GitError('Push safety check needs complete local history. This is a shallow repository; fetch the full history outside this app, then review the push again.')
         graft_path = os.fsdecode(self.git('rev-parse', '--git-path', 'info/grafts').stdout.rstrip(b'\r\n'))
@@ -914,6 +1244,7 @@ class Repository:
         messages = []
         message_cost = 0
         for offset in range(0, len(fields) - 1, 2):
+            check_operation()
             oid, body = fields[offset:offset + 2]
             if not re.fullmatch(rb'[0-9a-f]{40,64}', oid):
                 raise GitError('Outgoing commit messages could not be inspected safely. Push stopped.')
@@ -930,7 +1261,8 @@ class Repository:
             findings += (SafetyFinding('', 'warning', 'commit-changed-after-review', 'A local hook or concurrent process changed a commit after approval. Inspect the complete outgoing commits before publishing.'),)
         return findings
 
-    def push_target(self):
+    def push_target(self, *, safety_checks=True):
+        _bool_option(safety_checks, 'Safety checks')
         self.ensure_ready()
         head, branch = self.head(), self.branch()
         if not head: raise GitError('There are no commits to push.')
@@ -939,23 +1271,27 @@ class Repository:
         if remote and not self.ancestor(remote,head):
             raise GitError('Remote contains commits missing locally. Update from origin if fast-forward is possible. Diverged branches require manual resolution.')
         count,commits = self.range_summary(head,remote)
-        findings = self.outgoing_findings(head, remote) if count else ()
+        findings = self.outgoing_findings(head, remote) if count and safety_checks else ()
         if self.head() != head or self.branch() != branch or self.remote_url(push=True) != url:
             raise GitError('Repository changed during verification. Try again.')
-        return RemoteReview(branch,url,head,remote,count,commits,self.range_files(head,remote),findings)
+        return RemoteReview(branch,url,head,remote,count,commits,self.range_files(head,remote),findings,
+                            safety_checked=safety_checks)
 
     def push(self, expected, on_line):
+        safety_checks = _bool_option(expected.safety_checked, 'Safety checks')
         self.ensure_ready()
         if (self.branch(),self.remote_url(push=True),self.head()) != (expected.branch,expected.url,expected.head) or self.remote_tip(expected.url,expected.branch) != expected.remote:
             raise GitError('Branch, commit, origin or remote changed. Review the push again.')
         if not expected.count: return 'Nothing to push.'
         if expected.remote and not self.ancestor(expected.remote, expected.head):
             raise GitError('Remote history is not an ancestor of the reviewed commit. Push stopped.')
-        _block_findings(self.outgoing_findings(expected.head, expected.remote), 'Push')
+        if safety_checks:
+            _block_findings(self.outgoing_findings(expected.head, expected.remote), 'Push')
         if (self.branch(), self.remote_url(push=True), self.head()) != (expected.branch, expected.url, expected.head) or self.remote_tip(expected.url, expected.branch) != expected.remote:
-            raise GitError('Repository or remote changed during safety verification. Review the push again.')
+            raise GitError('Repository or remote changed during verification. Review the push again.')
         # Explicit URL and exact reviewed object. Normal non-forced push; never send tags.
-        stream(['git','-c','color.ui=false','push','--no-follow-tags','--recurse-submodules=no',expected.url,
+        _progress('Publishing the reviewed commits...')
+        stream(['git','-c','color.ui=false','-c','core.askPass=','push','--progress','--no-follow-tags','--recurse-submodules=no',expected.url,
                 f'{expected.head}:refs/heads/{expected.branch}'],on_line,self.root,self.env)
         return self.after_remote_action(expected.url,on_line)
 
@@ -994,5 +1330,7 @@ def stream(args, on_line, cwd=None, env=None, timeout=180):
     result = _execute(args, cwd=cwd, env=env, timeout=timeout, on_line=on_line)
     if result.returncode:
         raise GitError(f'Command failed (code {result.returncode}). See the log.')
+    if getattr(result, 'inherited_pipes_closed', False):
+        on_line('Git completed. Late output from a background process was closed after Git exited.')
 
 

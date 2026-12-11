@@ -354,22 +354,31 @@ class ProcessSafetyTests(unittest.TestCase):
             run(command, max_output=64)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group/orphan verification')
-    def test_timeout_stops_descendant_after_parent_exits(self):
+    def test_finished_parent_is_not_failed_by_inherited_pipes(self):
         with tempfile.TemporaryDirectory() as temp:
             marker = Path(temp) / 'survived.txt'
-            child_code = 'import time,pathlib; time.sleep(.8); pathlib.Path(' + repr(str(marker)) + ').write_text("bad")'
+            child_code = 'import time,pathlib; time.sleep(.8); pathlib.Path(' + repr(str(marker)) + ').write_text("finished")'
             parent_code = 'import subprocess,sys; subprocess.Popen([sys.executable,"-c",' + repr(child_code) + ']); print("parent finished",flush=True)'
             for name in ('captured', 'streamed'):
                 with self.subTest(name=name):
                     started = time.monotonic()
-                    with self.assertRaisesRegex(GitError, 'timed out'):
-                        if name == 'captured':
-                            run([sys.executable, '-c', parent_code], timeout=.2)
-                        else:
-                            stream([sys.executable, '-c', parent_code], lambda _: None, timeout=.2)
-                    self.assertLess(time.monotonic() - started, 2)
-                    time.sleep(.9)
-                    self.assertFalse(marker.exists())
+                    if name == 'captured':
+                        result = run([sys.executable, '-c', parent_code], timeout=.2)
+                        self.assertEqual(result.returncode, 0)
+                        self.assertIn(b'parent finished', result.stdout)
+                        self.assertTrue(result.inherited_pipes_closed)
+                    else:
+                        output = []
+                        stream([sys.executable, '-c', parent_code], output.append, timeout=.2)
+                        self.assertIn('parent finished', output)
+                    self.assertLess(time.monotonic() - started, .75)
+                    # A successful hook's background work is not cancelled just
+                    # because it inherited stdout. Only our pipe ends close.
+                    deadline = time.monotonic() + 2
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    marker.unlink()
 
 
 if __name__ == '__main__':
