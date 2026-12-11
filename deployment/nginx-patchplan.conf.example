@@ -1,0 +1,88 @@
+# Place in NGINX's http context. Substitute example hosts, certificates and the
+# 64-hex gateway secret. Keep this file readable only by the NGINX administrator.
+# Run this NGINX on the Docker host with the Patchplan port bound to loopback.
+upstream patchplan_backend { server 127.0.0.1:8087; }
+upstream patchplan_sso { server 127.0.0.1:4180; }
+
+# Only groups returned by the authenticated SSO subrequest are used.
+map $patchplan_groups $patchplan_role {
+    default "";
+    "~(^|[ ,])patchplan-admin([ ,]|$)" admin;
+    "~(^|[ ,])patchplan-operator([ ,]|$)" operator;
+    "~(^|[ ,])patchplan-viewer([ ,]|$)" viewer;
+}
+
+server {
+    listen 443 ssl;
+    server_name patchplan.example.com;
+    ssl_certificate /etc/nginx/tls/patchplan.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/patchplan.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    client_max_body_size 1800000;
+
+    location = /oauth2/auth {
+        internal;
+        proxy_pass http://patchplan_sso;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Original-URL $scheme://$host$request_uri;
+        proxy_set_header Content-Length "";
+        proxy_pass_request_body off;
+    }
+    location /oauth2/ {
+        proxy_pass http://patchplan_sso;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Auth-Request-Redirect $request_uri;
+    }
+    location ^~ /api/runner/ { return 404; }
+    location = /healthz { return 404; }
+    location / {
+        auth_request /oauth2/auth;
+        error_page 401 = /oauth2/sign_in;
+        auth_request_set $patchplan_user $upstream_http_x_auth_request_user;
+        auth_request_set $patchplan_groups $upstream_http_x_auth_request_groups;
+        auth_request_set $patchplan_cookie $upstream_http_set_cookie;
+        add_header Set-Cookie $patchplan_cookie;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+        proxy_pass http://patchplan_backend;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Patchplan-Gateway REPLACE_WITH_64_HEX_GATEWAY_SECRET;
+        proxy_set_header X-Patchplan-User $patchplan_user;
+        proxy_set_header X-Patchplan-Role $patchplan_role;
+        proxy_set_header X-Patchplan-Client-Cert "";
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie "";
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name patchplan-agents.example.com;
+    ssl_certificate /etc/nginx/tls/patchplan-agents.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/patchplan-agents.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_client_certificate /etc/nginx/tls/patchplan-device-ca.pem;
+    ssl_verify_client on;
+    ssl_verify_depth 3;
+    # Enable when you publish and refresh CRLs for the device certificate chain.
+    # ssl_crl /etc/nginx/tls/patchplan-device-crls.pem;
+    client_max_body_size 1048576;
+
+    location ~ ^/api/runner/(enroll|poll|report|download)$ {
+        proxy_pass http://patchplan_backend;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Patchplan-Gateway REPLACE_WITH_64_HEX_GATEWAY_SECRET;
+        proxy_set_header X-Patchplan-Client-Cert $ssl_client_escaped_cert;
+        proxy_set_header X-Patchplan-User "";
+        proxy_set_header X-Patchplan-Role "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie "";
+    }
+    location / { return 404; }
+}

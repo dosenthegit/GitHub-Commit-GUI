@@ -1,214 +1,206 @@
-# GitHub Commit GUI
+# Patchplan
 
-**Version 2.5.6 · Windows / Linux · Local desktop application**
+Version 2.0.130
 
-Choose changes confidently, inspect exact file versions, create a local commit and publish a reviewed set of commits to GitHub. The interface uses the PackMount-inspired sidebar, clear workflow cards, and Dark, Light and Midnight themes. The application and documentation are in English.
+Self-hosted patch management for Linux and Windows. Track inventory and update offers, schedule controlled patching and restarts, and review rollout, compliance and vulnerability reports.
 
-[Workspace guide](docs/WORKSPACE.md) · [Safety model](docs/SAFETY.md) · [Build and release](docs/BUILD.md) · [Changelog](CHANGELOG.md)
+![Patchplan overview](docs/images/patchplan-overview.png)
 
-## What's new in 2.5.6
+![Patch management](docs/images/patchplan-patch-management.png)
 
-- **Tcl/Tk cleanup:** GUI and real-Tcl test fixtures release their interpreter references on the creating thread, after their workers have stopped. This addresses the fatal `Tcl_AsyncDelete: async handler deleted by the wrong thread` crash that could surface during a later Git test.
-- **Responsive shutdown:** the app tracks its Git and background-read workers and waits for their actual exit before destroying the window. Closing continues through the GUI event loop, with cancellation and repository-state recovery retained.
-- **Regression coverage:** an isolated process exercises interpreter cleanup followed by garbage collection in another thread. Worker-lifecycle checks cover shutdown ordering and late callbacks.
-- **Node.js 24 build actions:** the previously supplied workflow update is included, with all four GitHub Actions pinned to their verified release commits.
+## Features
 
-**Workflow file access** from 2.5.4 remains under **GitHub account**. **Enable workflow access…** requests the additional scope for a verified GitHub CLI sign-in through browser approval, then checks the result. **Connect Git HTTPS** remains a separate action. After access is granted, return to **Workspace → Review push** to publish the existing local commit. Operation progress, cancellation, responsive large lists and recovery also remain available.
+- Linux patch management for APT, DNF, APK and Zypper on openSUSE Leap.
+- Windows Update and WinGet as separate agent channels.
+- One-time and recurring maintenance schedules, pilot groups, host delays, concurrency limits and managed reboots.
+- Host inventory, agent health, automatic rollout status, reports and change history.
+- Central Trivy scans of Linux OS packages. Trivy runs in Patchplan and does not need to be installed on each host.
+- Docker deployment with persistent workspace data and Home or Enterprise security mode.
 
-**Exact review** and **Safety checks** remain independent options in **Workspace → Review & commit**, both on by default. Their preferences are remembered. Partial staging, path/branch/author consistency, final commit confirmation, explicit push confirmation and non-forced push remain in every mode.
+## Install
 
-**Verification status:** the source, Git backend, safety checks, account isolation and headless Workspace controller are tested on Linux. Native GUI rendering, Windows execution and frozen installers must still pass the supplied CI and desktop checks. A graphical display is unavailable in this environment.
-
-## Install and start
-
-### Linux Mint / Ubuntu / Debian: source package
-
-The supplied source-based Debian package installs the application, icon, launcher and desktop entry. Python/Tk and Git remain system dependencies.
+You need Docker Engine and the Docker Compose plugin. Set a valid IANA time zone before the first start or upgrade. Patchplan will not start if `PATCHPLAN_TIMEZONE` is missing or invalid.
 
 ```bash
-sudo apt install ./GitHubCommitGUI-Linux-source_2.5.6_all.deb
+git clone https://github.com/dosenthegit/patchplan.git
+cd patchplan
+cp .env.example .env
 ```
 
-Start **GitHub Commit GUI** from the application menu, or run:
+Set the time zone in `.env`:
+
+```dotenv
+PATCHPLAN_TIMEZONE=Europe/Stockholm
+```
+
+Use a zone such as `America/New_York` or `Etc/UTC` if appropriate. When upgrading from a release that used Stockholm time, set `Europe/Stockholm` to preserve existing schedule times. Review and resave schedules if you later change the time zone.
+
+### Deploy
+
+Choose the security mode and image in `.env`. Enterprise mode is the default and requires a trusted HTTPS gateway with SSO and workspace roles. Home mode provides local administrator sign-in.
+
+For a published Docker Hub image:
+
+```dotenv
+PATCHPLAN_IMAGE=d0sn/patchplan:latest
+```
+
+For GitHub Container Registry, use `PATCHPLAN_IMAGE=ghcr.io/dosenthegit/patchplan:latest`. Then pull and start Patchplan:
 
 ```bash
-github-commit-gui
+docker compose pull --policy always workspace && \
+  docker compose up -d --no-build --pull never --wait workspace
 ```
 
-GitHub CLI (`gh`) is recommended for browser sign-in and the account repository list. The package recommends it through apt; if it is missing, **Settings > System dependencies** provides installation guidance. Removing the application with `sudo apt remove github-commit-gui` preserves repositories, user settings and system credentials.
+For a local source build, leave `PATCHPLAN_IMAGE` empty and run `docker compose up -d --build --wait workspace`.
 
-### Run the complete source directory
+The Compose service stores workspace data in the persistent `workspace-data` volume mounted at `/data`. Keep the same Compose project and volume when upgrading. Back up the volume before changing versions.
 
-Linux:
+### Home mode
 
-```bash
-sudo apt update
-sudo apt install git gh python3 python3-tk openssh-client
-unzip github-commit-gui-2.5.6.zip
-cd github-commit-gui-2.5.6
-bash start.sh
+Add these settings to `.env` before starting:
+
+```dotenv
+PATCHPLAN_SECURITY_MODE=home
+PATCHPLAN_HOME_USERNAME=admin
+PATCHPLAN_HOME_PASSWORD='use-a-unique-password-of-at-least-12-characters'
+PATCHPLAN_ORIGIN=https://patchplan.example.com
 ```
 
-Windows:
+For a local test on the Docker host, use `PATCHPLAN_LISTEN_IP=127.0.0.1`, `PATCHPLAN_PORT=8087` and `PATCHPLAN_ORIGIN=http://localhost:8087`. Open the configured origin and sign in. Home sessions end after 12 hours, when the user signs out, or when the container restarts.
 
-```powershell
-winget install --id Git.Git -e
-winget install --id GitHub.cli -e
-```
+For LAN or VPN access, place an HTTPS reverse proxy in front of Patchplan, preserve the external `Host` header and keep the backend private. Existing agents can poll and report without trusted proxy configuration. Agent file downloads through the proxy require `PATCHPLAN_AGENT_TRUSTED_PROXIES` set to the immediate peer IP as seen by the Patchplan container. Forward `X-Forwarded-Proto: https` and the real agent IP at the end of `X-Forwarded-For`. These rules apply to Synology and other reverse proxies.
 
-Install Python 3.12 x64 with Tcl/Tk, extract the complete ZIP, then double-click `start.bat` or run `py -3 github_commit_gui.py`. Restart the app after installing Git/gh so it sees the updated PATH.
+Enterprise enrollment uses a device certificate, a one-time enrollment code and a per-channel token. See [Enterprise security](deployment/SECURITY.md).
 
-Keep the entire source directory together: the main script now uses `workspace_ui.py`, `workspace.py`, `git_backend.py`, `safety.py`, `account.py`, `platform_support.py` and `assets/`. Running from source requires Python 3.9+ and Git 2.29+. No third-party Python packages are required at runtime. Native OS dialogs can follow the system language.
-
-### Native release packages
-
-The included build workflow produces these files **after a successful native CI run**:
-
-| Platform | Artifact | Use |
-|---|---|---|
-| Windows x64 | `GitHubCommitGUI-Windows-x64.exe` | Run directly |
-| Windows x64 | `GitHubCommitGUI-Windows-x64-Setup.exe` | Per-user installer and uninstaller |
-| Linux x86_64 | `GitHubCommitGUI-Linux-x64.AppImage` | Make executable and run |
-| Debian / Ubuntu / Mint amd64 | `GitHubCommitGUI-Linux-amd64.deb` | Install with apt |
-
-These native packages bundle Python/Tk and use the user's existing Git, gh and SSH. They are distinct from the supplied source-based Debian package. Targets are Windows 10/11 x64 and Linux x86_64 with glibc 2.35+ and X11/XWayland (for example Ubuntu 22.04+, Mint 21+ or Debian 12+). Native ARM and macOS packages are not provided. Windows builds are unsigned unless you configure signing separately. See [Build and release](docs/BUILD.md).
-
-## Everyday workflow
-
-The default workflow keeps both **Exact review** and **Safety checks** enabled.
-
-1. **Open a project.** Use **Repository** to open a local root, choose a recent repository, clone from GitHub, or initialize a new local project. Connect a new project to an empty GitHub repository. Clone instead if the remote already has history.
-2. **Choose changes.** In **Workspace**, use **Include all (N)** for every current change in the project. Or use folder checkboxes, search, filters and **Include shown** for a smaller commit. Hidden files and deletions are included in Git's change list; ignore rules remain respected.
-3. **Review.** Click **Review selected**. Inspect file diffs, left-out changes and safety findings. Acknowledge applicable warnings and intentional omissions, then approve. If staging already exists, **Review staged** uses those exact versions, including partially staged files.
-4. **Commit locally.** Enter a message. The app checks live local status again, shows the branch, author and remaining changes, then asks for confirmation. It revalidates the reviewed tree and identity before committing. Confirmed success keeps you in Workspace and clears the draft; an unsuccessful or unresolved result preserves it.
-5. **Publish separately.** Click **Review push**. Check the actual GitHub destination, branch, outgoing commits and safety results. Confirm to perform a normal, non-forced push of the exact reviewed commit. No automatic push follows a local commit.
-
-To skip manual file-version approval, turn off **Exact review** in Workspace. **Commit locally** then prepares the selected or staged versions, presents applicable safety findings if checks are enabled, and asks for final confirmation. Push still has its own destination/outgoing-commit approval. See all four option combinations, selection rules and keyboard controls in the [Workspace guide](docs/WORKSPACE.md).
-
-## Monitor or stop an operation
-
-The header displays the active phase and elapsed time; **Workspace status** shows the important result and next step. **Activity log** contains the detailed Git output. You can move between pages while an operation runs. Commands that would change repository state, file inclusion or the current draft remain disabled until it finishes.
-
-Use **Cancel operation** to request a stop. The app stops its active subprocesses and checks the resulting repository state. A cancellation request can arrive after Git has already created a commit or changed a branch, so it is not a promise that nothing changed. Read the resulting status before retrying. Working files and staging are preserved, partial clone folders are not deleted, and the original action is never repeated automatically.
-
-If cloning or initialization completes but the first status read fails, the new repository opens with **Refresh required**. Use **Refresh** when the reported problem is resolved. If a clone stops before completion, inspect its destination; use **Open root folder** if it is a usable repository, or select a different destination for a new clone. The application does not overwrite an existing destination.
-
-## Navigation
+## Use
 
 | Page | Purpose |
 |---|---|
-| Workspace | Inclusion, read-only inspection, exact review, local commit, separately reviewed push and concise activity status |
-| Repository | Open, clone, initialize, recent projects, origin, fetch, fast-forward update and branches |
-| Commit history | Latest 100 local commits and commit details |
-| GitHub account | Detect/sign in/sign out, check or enable workflow file access, connect Git HTTPS and set repository-specific author identity |
-| Settings | Themes, automatic refresh, dependencies and update checks |
-| Activity log | Operation output and actionable failures |
+| Overview | Review OS distribution, update offers and scan evidence. |
+| Host inventory | Add and group hosts, review automatic rollout status and manage inventory. |
+| Agent status | Review contacts, channels and agent credentials. |
+| Patch management | Compare installed and repository versions, inspect update offers and queue patches. |
+| Scheduling | Manage patch and reboot jobs and review per-host results. |
+| Vulnerabilities | Review Linux OS package findings from Trivy. |
+| Reports | Generate compliance, WinGet and vulnerability reports. |
+| Rollout Status | Review host checks and evidence across a rollout. |
 
-## Authentication and author identity
+A host is **Verified** when agents report, patch inventory is complete and current, and no pending patch, restart or unresolved run needs attention. Patchplan fills in the reported OS version when available. A required reboot remains visible until a later report confirms a newer boot.
 
-At startup the application checks existing GitHub CLI authentication, then the system HTTPS credential helper, then an existing SSH key where appropriate. These advisory checks run in the background, so local repository work can start while account discovery is pending. Verification has time limits and uses the GitHub API or SSH greeting. A configured Git author name is never treated as proof of GitHub sign-in.
+CSV host imports use `hostname,os,site,environment,group`. **Show sample data** opens demo hosts, patch offers and sample reports. Email delivery and schedule changes require the live workspace.
 
-Account commands run in a private neutral directory. They cannot discover a repository-local credential helper from the application's launch directory or temporary parent directory. Normal user-level Git, gh and SSH configuration remains available. The account shown may differ from the actual identity used by a particular repository transport; GitHub enforces repository permissions.
+## Agents
 
-**Sign in** uses GitHub CLI's browser/device flow. The one-time code appears in Activity log, with a browser link if needed. **Connect Git HTTPS** configures gh as Git's HTTPS helper after confirmation. The account repository browser lists up to 100 owned repositories; use a clone URL for other repositories.
+Add the host in **Host inventory**, then open **Agent status → Manage token** and select its channel. Use the bootstrap command shown in the credential dialog. Enterprise installations also need the matching device certificate. Set `PATCHPLAN_AGENT_ORIGIN` when agents use a different HTTPS origin from the console.
 
-**Sign out** re-verifies the same account before targeted CLI logout or HTTPS credential rejection. This can affect other Git clients using those system credentials. It does not remove SSH keys or end browser sessions. Environment tokens must be removed outside the application. Tokens are not stored in app settings; helper credentials are used temporarily in memory for verification. A fresh check reports whether another authentication method remains.
+| Channel | Requirements |
+|---|---|
+| Linux | Root installation, systemd or Alpine OpenRC, `flock`, Python 3.8+ for installation and legacy migration, and APT, DNF, APK or Zypper on openSUSE Leap. With HTTPS, enabled automatic updates or a queued agent update can migrate supported Python installs to the Go runtime. See the [Go agent notes](agents/go/README.md). |
+| Windows Update | Elevated 64-bit Windows PowerShell 5.1. The scheduled task runs as SYSTEM and follows the host update policy, including WSUS. |
+| WinGet | Install for the intended user. The user task runs while that account is signed in. Machine-wide mode requires PowerShell 7 and Microsoft.WinGet.Client installed for all users. |
 
-**Set repository identity…** saves the author name and email only for the open repository. Global Git identity is unchanged. The effective author appears in Workspace and the review; changing it invalidates an existing approval. A GitHub noreply email is accepted.
+For Home mode, register a host with its actual client IP, or a hostname/FQDN that resolves to that IP inside the Patchplan container. The signed Linux bootstrap link expires after 15 minutes. If curl or wget reports HTTP 401, use **Refresh Linux command** and copy the full command, including its download ticket.
 
-### Workflow file access
-
-GitHub can reject an HTTPS push that adds or changes `.github/workflows/` files when its OAuth credential lacks the `workflow` scope. The local commit still exists. GitHub defines this scope for adding and updating workflow files; it does not grant repository access that the account otherwise lacks. See [GitHub's OAuth scope documentation](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps).
-
-1. Open **GitHub account** and check the **Workflow file access** card.
-2. With a verified GitHub CLI sign-in, choose **Enable workflow access…** and approve the additional access in GitHub's browser flow. The one-time code and browser guidance appear in Activity log when needed.
-3. Wait for the account check to confirm the new permission. If Git uses another HTTPS helper, use **Connect Git HTTPS** separately and confirm that change.
-4. Return to **Workspace → Review push**, check the destination and outgoing commits, and confirm the push again. **No new commit is needed.**
-
-The card distinguishes confirmed permission, confirmed missing scope and unknown permission. Unknown can mean that the credential does not expose OAuth scope metadata, the account uses SSH, or verification failed. An unknown result is not proof that access is missing. **Enabled** describes the checked credential, not a guarantee that every repository or another Git helper will accept the push.
-
-The enable action uses GitHub CLI's stored sign-in. Environment tokens, fine-grained personal access tokens and credentials managed by another helper may need changes in their own provider settings. A fine-grained token uses repository permissions: select the intended repository and the required **Contents: read and write** and **Workflows: read and write** access for workflow-file changes. These are distinct from the classic OAuth `workflow` scope. See [GitHub's token permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
-
-Workflow file access grants permission to publish workflow files. Enabling or running GitHub Actions for a repository is a separate repository setting; this account action does not change it.
-
-## Refresh and synchronization
-
-Local auto-refresh runs every 10 seconds by default. It pauses for foreground work and modal dialogs, ignores stale results, and preserves the message, selection, filters, scroll position and valid approvals. Unchanged lists are not rebuilt. New paths are never silently selected. Missing or clean selected paths are removed with a visible notice. A branch change clears the old selection. Failure to read status disables commit/inclusion until a successful refresh.
-
-Automatic refresh does not fetch, pull, commit, push or re-check network authentication. The check time in **Workspace status** refers to local status. Ahead/behind is explicitly based on cached `origin/<branch>` refs. **Fetch origin** updates those refs. **Update from origin** checks the live matching branch and requires a clean working tree, a review and a fast-forward. Divergence requires manual resolution.
-
-Branch switches and creation require a clean working tree. A detached HEAD can be recovered through a local branch. Draft-discard confirmation protects explicit repository/branch changes. Merge/rebase conflict resolution, stash, history rewriting, branch deletion and force push are outside this application's scope.
-
-## Security boundaries
-
-In every mode, the app preserves partial staging, refuses implicit file-selection expansion and rechecks the exact commit/push target before execution. With **Safety checks** enabled, supported credential patterns and files above GitHub's regular-Git size limit are blocking findings; sensitive filenames, binary/non-UTF-8 files, symlinks, suspicious assignments and incomplete scans require attention. Turning checks off skips those scanner findings for local commits, commit messages and outgoing history. Disabled checks are labelled explicitly and never presented as a passed scan.
-
-**The scanner is bounded and cannot guarantee that a repository is secret-free.** It does not decrypt/unpack archives, validate credentials with providers, inspect already-published remote history or traverse submodule repositories. Git hooks, filters and helpers remain executable parts of trusted Git configuration. A hook/concurrent writer can alter a commit; the app detects a resulting tree mismatch and warns. Review that history before publishing.
-
-See [Safety model](docs/SAFETY.md) for precise scan limits, failure behavior, logs, submodules, timeout handling and verification limits.
-
-## Settings and updates
-
-Theme, recent paths, folder view, refresh preference, the two Workspace review/check options and release source use the existing settings location:
-
-- Linux: `$XDG_CONFIG_HOME/github-commit-gui/settings.json`, or `~/.config/github-commit-gui/settings.json`.
-- Windows: `%LOCALAPPDATA%\github-commit-gui\settings.json`.
-- Explicit `XDG_CONFIG_HOME` overrides either platform.
-
-Settings use atomic replacement and mode 0600 on Linux; Windows uses the user's profile access controls. Portable executables still use the current user's normal settings and credentials.
-
-**Settings > Application updates** checks a public GitHub repository's latest published stable release. Native builds can embed the repository name; configure it manually for source/source-package installs. The check sends no account token and offers a browser link. It never downloads or installs an update automatically. Drafts, prereleases and private release sources are excluded.
-
-## Verification
-
-The supplied suite covers real local Git operations, selection and staging, bounded safety checks, optional-check behavior, account isolation, platform helpers and headless Workspace behavior. Recovery tests distinguish completed clone/init/branch operations from a later failed snapshot. Status tests cover state priorities and avoid treating cached remote references as live GitHub verification.
-
-Headless logic and Git integration tests:
+For a Home-mode Linux installation:
 
 ```bash
-python3 -m unittest -v test_git_backend test_git_safety test_backend_runtime test_optional_checks_backend test_account test_workflow_permissions test_workflow_account_ui test_safety test_workspace test_workspace_status test_workspace_controller test_responsiveness test_workflow_recovery test_platform
+cd agents/linux
+sudo bash install.sh https://patchplan.example.com
 ```
 
-Native GUI tests on a Linux test display:
+For Windows, download the channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run it on the registered host. This bootstrap retrieves the rendered Windows runtime from your Patchplan server; do not install or update a Windows host by running the placeholder `Runner.ps1` or `Install-Runner.ps1` directly from the source archive.
 
-```bash
-xvfb-run -a -s '-screen 0 1600x1000x24' python3 -m unittest -v
+For Windows Update:
+
+```powershell
+.\Get-PatchplanAgent.ps1 -Channel windows-update
 ```
 
-On an interactive Windows/Linux desktop, `python -m unittest -v` runs the GUI suite too. GUI tests are explicitly skipped when Linux has no DISPLAY; headless controller tests are separate and do not claim rendering coverage. CI runs all tests plus frozen executable/installer smoke tests. Real GitHub sign-in/sign-out and GitHub-hosted pushes still need account-based testing; automated network-flow tests use temporary local bare Git repositories, and account API replies are simulated.
+Use `-Channel winget` for the WinGet agent and its separate token. Use `--allow-http` on Linux or `-AllowHttp` on Windows only for a direct HTTP agent test. Agent file downloads through Patchplan require HTTPS.
 
-## Troubleshooting
+In **Agent status**, **Update agent** queues a newer agent version for one channel, **Migrate to Go** queues a runtime migration for an eligible Python agent, and **Update all agents** queues every eligible registered channel. Automatic runtime updates are disabled by default. To enable them, set `PATCHPLAN_AGENT_AUTO_UPDATE=true` on the server and recreate the container. Updates wait until the channel can poll without active maintenance or an unreported result. They preserve registration and agent configuration. Supported Linux Python installs can migrate to Go through this flow; a watchdog restores Python if Go does not check in. Windows Update and WinGet remain PowerShell agents. See the [Go agent notes](agents/go/README.md) for supported hosts and current limitations.
 
-### Push rejected because the OAuth App lacks workflow scope
+Agents older than 2.0.29 need a one-time local update. On Linux, run `sudo bash install.sh --update`. To update Windows without changing its registration, download a fresh channel-specific `Get-PatchplanAgent.ps1` from **Agent status → Install agent** and run `Get-PatchplanAgent.ps1 -Channel windows-update -Update` in elevated PowerShell. For per-user WinGet, use `-Channel winget -Update` as the installed Windows user. Add `-WinGetSystem` for a system-wide WinGet installation. The updater retrieves the rendered runtime from Patchplan and refuses to replace files while the agent is running.
 
-Use **GitHub account → Workflow file access → Enable workflow access…**. You can also add the scope immediately from a terminal with an existing GitHub CLI sign-in:
+## Operations
 
-```bash
-gh auth refresh --hostname github.com --scopes workflow
+### Vulnerability scans
+
+The Patchplan image includes Trivy and runs it centrally as an unprivileged user. Linux agents send installed OS package evidence and do not need a Trivy executable. Update Linux agents to 2.0.42 or later. In **Vulnerabilities**, choose **Scan now** or schedule recurring scans.
+
+If an agent or network interruption leaves a scan queued, an operator can retry it or cancel it from the host's scan card. Retrying replaces any expired scan lease and keeps the previous report visible until a new result arrives. Cancelling invalidates the request so a late result is discarded.
+
+Supported package families are Debian, Ubuntu, Alpine, RHEL, Rocky Linux, AlmaLinux and openSUSE Leap. Coverage depends on the OS release and Trivy's database. Reports distinguish the running kernel, other installed kernels and kernel build/support packages when inventory allows. Containers share their host kernel, so scan the container host separately to assess kernel vulnerabilities.
+
+**Unique CVEs** counts each CVE once per host. **Package findings** counts each advisory, package and installed version combination once, so different affected packages or versions remain visible. Both counts are available in the web interface and PDF reports. Run a new scan after upgrading to 2.0.98 to get the revised counts. Existing reports retain their original results.
+
+Allow outbound HTTPS access from the Patchplan container to Trivy's vulnerability database registries. Trivy downloads current databases during scans and caches them under `/data/trivy` on the persistent data volume. Database updates do not require a new Patchplan image. Partial evidence, unsupported OS releases and scan failures are reported in the interface.
+
+#### Package inventory
+
+Search the latest reported Linux packages and Windows software by package, publisher, host or version. Filter by operating system, distribution, site, environment, host group, host, scope, version status or reported security update. **Show hosts** opens matching installations across hosts. Linux package rows come from the patch inventory and include installed versions, reported candidates and repository differences.
+
+#### Windows application inventory
+
+Open **Package inventory**, select a host and choose **Refresh application inventory**. The Windows Update agent reads machine-wide applications from both uninstall registry views. Select **Show hosts** beside an application to see the reporting hosts, installed versions and inventory timestamps. Results reflect the latest available inventory for each host. CVE assessment is available for Linux hosts.
+
+If a Windows or Linux Go agent repeatedly fails to resume a journaled job, an administrator can queue a runtime update. The recovery update requires HTTPS and an idle host with no job in the server's running state. It preserves any unknown job and its local journal for verification. A Windows candidate also runs an inventory probe before installation, and its previous runner is retained until polling succeeds.
+
+If outbound HTTPS is intercepted by a TLS proxy, mount its public root CA as a read-only PEM file and set `PATCHPLAN_TRIVY_CA_FILE` to the path inside the container. TLS verification remains enabled.
+
+```yaml
+services:
+  workspace:
+    environment:
+      PATCHPLAN_TRIVY_CA_FILE: /run/patchplan-ca/proxy-ca.pem
+    volumes:
+      - ./proxy-ca.pem:/run/patchplan-ca/proxy-ca.pem:ro
 ```
 
-Complete the browser approval, then check the account and reported scopes:
+On Alpine, install bootstrap prerequisites as root with `apk add bash python3 util-linux shadow musl-utils ca-certificates`. The agent uses an OpenRC service. On openSUSE Leap it uses a systemd timer. Alpine and Leap package offers do not include security advisory classification. Tumbleweed and transactional openSUSE editions use a different update workflow.
 
-```bash
-gh auth status --hostname github.com
+### Scheduling and rollouts
+
+Schedules support one-time or recurring patching and restarts, with start windows, concurrency limits and host delays. For a staged rollout, select pilot hosts. Production hosts wait for successful pilot results and a later complete inventory on the same channel. A reported reboot requires newer boot evidence. If a job result is unconfirmed, Patchplan marks the host **Verification pending**, automatically requests a fresh inventory and keeps new maintenance blocked. The run result shows whether that scan is queued, incomplete or complete, including its time and reported update count. A complete inventory is evidence of package state, but it does not prove that an installer process or restart has stopped. Review the host, confirm it is idle and has no pending restart, then use **Release after verification** in **Run history → View host results**. Run history retains the executed target list.
+
+**Install all updates on this host** queues eligible reported offers for the selected host. Windows Update and WinGet are separate channels and should be reviewed separately. The agent receives an inventory scan request on its next eligible poll. Patch and restart jobs can start only when their prerequisites are met and the start window is still open. Recurring jobs can start during the current open window after a server interruption. Expired windows never start maintenance.
+
+### Reports and email
+
+Under **Administration → Reports**, create and download PDF reports or configure delivery by email. Report types include compliance, WinGet and Linux vulnerability findings. Depending on the report type, filters include operating system, distribution, site, environment and host group. Scheduled delivery uses the workspace time zone.
+
+Example SMTP settings:
+
+```dotenv
+PATCHPLAN_SMTP_HOST=smtp.example.com
+PATCHPLAN_SMTP_PORT=587
+PATCHPLAN_SMTP_MODE=starttls
+PATCHPLAN_SMTP_FROM=patchplan@example.com
+PATCHPLAN_SMTP_USER=patchplan@example.com
+PATCHPLAN_SMTP_PASSWORD_FILE=/run/secrets/patchplan-smtp-password
 ```
 
-The status command hides the token by default. Keep the token hidden; no token value is needed to diagnose this permission. If the correct CLI account now has workflow access but Git still uses a different HTTPS credential, use **Connect Git HTTPS** in the app, or deliberately configure that connection with `gh auth setup-git --hostname github.com`. Then use **Review push** again for the existing commit. Signing out, recreating the commit and enabling repository Actions are unnecessary for this scope correction.
+Mount the password file read-only or set `PATCHPLAN_SMTP_PASSWORD` in private deployment configuration. For an unauthenticated relay, leave both credential fields empty. Use `starttls` or `tls` for encrypted delivery. Enterprise mode requires encryption. Check **Delivery history** for acceptance, partial rejection, failure or an unconfirmed outcome.
 
-These commands operate on the active stored GitHub CLI account. An environment-provided token or externally managed fine-grained token must be updated through its own configuration. Official references: [gh auth refresh](https://cli.github.com/manual/gh_auth_refresh), [gh auth status](https://cli.github.com/manual/gh_auth_status), and [authenticating Git over HTTPS](https://docs.github.com/en/github-cli/github-cli/authenticating-with-github-cli#authenticating-git-over-https).
+### Inventory and rescans
 
-### Other operation or authentication problems
+**Patch management → Hosts and installed packages** shows installed versions and repository comparisons. From a host card, **Queue inventory scan** requests fresh package inventory for selected registered channels; **View reported patches** opens offers for one channel. The request runs when each agent next contacts Patchplan and does not install updates or restart the host. Use **Reload reports** to read the latest saved data.
 
-For a slow operation, check the phase and elapsed time in the header, then **Activity log**. Clone/fetch/push progress can pause while the server or an external Git component is working. Use **Cancel operation** if needed, wait for the recovery status, and inspect any reported commit or destination before retrying. Do not remove Git lockfiles or partial clone folders while a Git process is still active.
+Operators and administrators can choose **Queue inventory scan** for a registered channel, including a channel that has not submitted its first inventory yet. Reports older than 12 hours, or superseded by maintenance on that host and channel, require a new scan before their offers can be queued. Offline hosts receive the request when they next poll. A failed scan is reported separately from the last successful inventory, so old package data is never presented as current. A scan that does not confirm its start or return a result within 30 minutes is marked failed. Either condition releases the queued request and allows an operator to retry; agents automatically retry failed scans after one hour. Selecting **Queue inventory scan** again replaces the existing request. Agents running 2.0.96 or later confirm each scan with an attempt ID, so a late result cannot complete a newer request. Earlier agents still use the legacy scan protocol. Agents otherwise rescan every six hours. If APT reports stale indexes, repository comparisons remain unverified until a successful refresh.
 
-If Git cannot authenticate without prompting, use **GitHub account → Sign in** or complete the required SSH/credential/signing setup outside the app, then try again. Required hooks and signing are not silently disabled to make a command finish.
+### Troubleshooting
 
-```bash
-gh auth status --hostname github.com
-gh auth login --hostname github.com --git-protocol https --web
-gh auth setup-git --hostname github.com
-```
+- Open a host card and use **Latest installation**, **Latest reboot** or **Agent logs** to review results. When the agent reports package manager output, it is visible under **Latest installation** and in the matching entry in **Run history**.
+- Check **Last contact** in **Agent status**. On Linux with systemd, run `sudo journalctl -u patchplan-agent-go.service -n 40` for Go or `sudo journalctl -u patchplan-agent.service -n 40` for Python. For Windows Update, inspect the **Patchplan Agent - Windows Update** task and `%ProgramFiles%\\PatchplanAgent - Windows Update\\runner.log`.
+- If a Home-mode agent download is denied, check the container log for `Patchplan agent download denied`. Confirm that `proxyPeer`, `clientIp` and the host record match the proxy and agent network path.
+- For an uncertain maintenance result, open **Scheduling → Run history → View host results**. Patchplan requests a fresh inventory automatically. Wait for a complete scan, then verify that the host is idle and has no pending restart before using **Release after verification**. Partial or failed inventory is not enough to release the host.
+- To remove an agent and host, choose **Delete host** on the host card. For a disconnected host stuck in removal, an administrator can use **Force removal**. Patchplan revokes credentials, removes schedule targets and preserves run history. Remaining agent files or tasks may need local cleanup.
 
-For SSH, verify GitHub's host fingerprint before trusting a new key. Check Activity log for failures; inspect it before sharing because paths, filenames, ordinary Git output and temporary sign-in codes can remain.
+Live overview, agent status, host status, patch inventory and scheduling refresh in the background every 30 seconds. Refresh pauses in a hidden tab or while editing, using a dialog or reviewing expanded run details.
 
-References: [Git add and ignore rules](https://git-scm.com/docs/git-add) · [Git credential helpers](https://git-scm.com/docs/gitcredentials) · [GitHub CLI logout](https://cli.github.com/manual/gh_auth_logout) · [GitHub file size limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github).
+## License
+
+Patchplan source and documentation are available under the [MIT License](LICENSE). Third-party components retain their own licenses. The Docker image includes Trivy under Apache 2.0, with its license and notice in `licenses/trivy/`.
+
+[Security](deployment/SECURITY.md) · [Docker Hub](https://hub.docker.com/r/d0sn/patchplan) · [GitHub](https://github.com/dosenthegit/patchplan)

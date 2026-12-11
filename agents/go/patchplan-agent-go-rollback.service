@@ -1,0 +1,7 @@
+[Unit]
+Description=Rollback an unconfirmed Patchplan Go agent migration
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/patchplan-agent-go/rollback-check
+UMask=0077

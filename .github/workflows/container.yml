@@ -1,0 +1,33 @@
+name: Patchplan container
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  schedule:
+    - cron: '17 3 * * 1'
+      timezone: Europe/Stockholm
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: patchplan-container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-image.yml
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-image.yml
+    with:
+      publish: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

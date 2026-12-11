@@ -1,0 +1,12 @@
+[Unit]
+Description=Patchplan Go Linux agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/patchplan-agent-go/patchplan-agent
+TimeoutStartSec=6h
+UMask=0077
+NoNewPrivileges=yes
+ProtectKernelLogs=yes

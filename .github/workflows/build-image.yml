@@ -1,0 +1,238 @@
+name: Build and verify Patchplan
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
+
+jobs:
+  windows-agent:
+    name: Windows agent checks
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Verify the Windows agent journal on Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\windows-journal.test.ps1
+      - name: Verify Windows runtime rollback on Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\windows-runtime-upgrade.test.ps1
+      - name: Verify Windows Go job recovery
+        shell: pwsh
+        working-directory: agents/windows/go
+        run: go test ./...
+      - name: Build and verify Windows Go inventory
+        working-directory: agents/windows/go
+        shell: pwsh
+        run: |
+          go build -o "$env:RUNNER_TEMP\patchplan-windows-inventory.exe" .
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Go compilation failed.' }
+          $inventory = & "$env:RUNNER_TEMP\patchplan-windows-inventory.exe" --evidence | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $inventory.platform -ne 'windows' -or
+              $inventory.build -notmatch '^\d+\.\d+$' -or @($inventory.apps).Count -lt 1) {
+            throw 'Windows registry inventory verification failed.'
+          }
+
+      - name: Verify the Windows Go and PowerShell job bridge
+        shell: pwsh
+        run: .\scripts\windows-go-bridge.test.ps1 -Executable "$env:RUNNER_TEMP\patchplan-windows-inventory.exe"
+
+  image:
+    name: Container checks
+    needs: windows-agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check Linux package manager integration
+        run: python3 scripts/linux-package-managers.test.py
+
+      - name: Compile Go Linux agent for supported architectures
+        run: |
+          set -euo pipefail
+          docker run --rm --network bridge \
+            -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
+            golang:1.27.4-bookworm \
+            sh -ec 'go test ./...'
+          for arch in amd64 arm64; do
+            docker run --rm --network bridge \
+              -v "$GITHUB_WORKSPACE/agents/go:/src:ro" -w /src \
+              golang:1.27.4-bookworm \
+              sh -ec "CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o /tmp/patchplan-agent ."
+          done
+
+      - name: Check for sensitive files and credentials
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          python3 scripts/check-git-files.py
+          scanner_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$scanner_dir"' EXIT
+          archive="$scanner_dir/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          printf '%s  %s\n' "$GITLEAKS_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$scanner_dir" gitleaks
+          "$scanner_dir/gitleaks" git --redact=100 --no-banner --log-opts=--all
+
+      - name: Resolve and audit npm dependencies
+        env:
+          REFRESH_NPM: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          base_image="$(awk 'toupper($1)=="FROM" {print $2; exit}' Dockerfile)"
+          [[ "$base_image" =~ ^node:[a-zA-Z0-9._-]+(@sha256:[a-f0-9]{64})?$ ]]
+          docker pull "$base_image"
+          npm_container() {
+            docker run --rm --user "$(id -u):$(id -g)" -e npm_config_cache=/tmp/npm-cache \
+              -v "$GITHUB_WORKSPACE:/src" -w /src "$base_image" npm "$@"
+          }
+          if [[ "$REFRESH_NPM" == 'true' ]]; then
+            npm_container update --package-lock-only --ignore-scripts --no-audit --no-fund
+          fi
+          npm_container audit --omit=dev --audit-level=high
+          docker run --rm --network none -e PATCHPLAN_TIMEZONE=Europe/Stockholm -v "$GITHUB_WORKSPACE:/src:ro" -w /src "$base_image" \
+            node --test scripts/schedule-claim.test.mjs scripts/windows-central.test.mjs
+          sha256sum package-lock.json
+
+      - name: Build and verify the image
+        run: |
+          set -euo pipefail
+          notice='New installations and upgrades require PATCHPLAN_TIMEZONE at container runtime. Set Europe/Stockholm to preserve schedules from versions that used Stockholm time.'
+          printf '::notice title=Required deployment setting::%s\n' "$notice"
+          printf '%s\n' "$notice" >> "$GITHUB_STEP_SUMMARY"
+          docker build --pull --no-cache \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "io.patchplan.npm-lock.sha256=$(sha256sum package-lock.json | cut -d' ' -f1)" \
+            --tag patchplan:ci .
+          runner="patchplan-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -f "$runner" >/dev/null 2>&1 || true' EXIT
+          export PATCHPLAN_HOME_PASSWORD="$(openssl rand -hex 24)"
+          docker run -d --name "$runner" --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /data:rw,nosuid,nodev,uid=1000,gid=1000,mode=0750 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
+            -e PATCHPLAN_TIMEZONE=Etc/UTC -e PATCHPLAN_SECURITY_MODE=home -e PATCHPLAN_HOME_PASSWORD patchplan:ci
+          ready=false
+          for _ in {1..30}; do
+            if docker exec "$runner" node -e "fetch('http://127.0.0.1:3000/healthz',{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != 'true' ]]; then
+            docker logs "$runner"
+            exit 1
+          fi
+          docker exec "$runner" /usr/local/bin/trivy --version
+          expected_agent="Patchplan Go agent $(node -p "require('./package.json').version")"
+          [[ "$(docker exec "$runner" /app/agents/go/build/patchplan-agent-linux-amd64 --version)" == "$expected_agent" ]]
+          # The publish runner is amd64. Inspect the packaged ARM64 ELF without executing it.
+          docker exec "$runner" test -x /app/agents/go/build/patchplan-agent-linux-arm64
+          docker exec "$runner" cat /app/agents/go/build/patchplan-agent-linux-arm64 |
+            python3 -c 'import struct, sys; data = sys.stdin.buffer.read(); sys.exit(0 if len(data) >= 64 and data[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", data, 18)[0] == 183 else "Expected a 64-bit AArch64 ELF agent.")'
+          docker exec "$runner" node --input-type=module -e '
+            import { agentBundle, agentRuntime, windowsAgentArtifact } from "./agent-download.mjs";
+            import { readFileSync } from "node:fs";
+            const {version} = JSON.parse(readFileSync("./package.json"));
+            if (JSON.stringify(windowsAgentArtifact()).length > 7500000) throw new Error("Windows runtime artifact exceeds its download limit");
+            for (const bundle of [agentBundle("windows-update",version),agentRuntime("windows-update",version)]) {
+              const runner = Buffer.from(bundle.files["Runner.ps1"],"base64").toString();
+              if (!/inventoryHash = .[a-f0-9]{64}/.test(runner) || JSON.stringify(bundle).length > 1900000) {
+                throw new Error("Windows Go inventory artifact missing or exceeds the agent download limit");
+              }
+            }'
+          docker exec "$runner" sh -c 'test -s "$SSL_CERT_FILE"'
+          docker exec "$runner" sh -c 'test -s /app/LICENSE && test -s /app/licenses/trivy/LICENSE && test -s /app/licenses/trivy/NOTICE'
+          docker exec -i "$runner" node --input-type=module < scripts/container-smoke.mjs
+
+      - name: Publish tested image
+        id: publish
+        if: inputs.publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          head_sha="$(GH_TOKEN="$GHCR_TOKEN" gh api "repos/$GITHUB_REPOSITORY/commits" \
+            --method GET -f sha="$DEFAULT_BRANCH" -F per_page=1 --jq '.[0].sha')"
+          [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            printf 'Publication skipped because the default branch has advanced.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+            if ! [[ "$DOCKERHUB_IMAGE" =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*$ && -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+              echo 'Set DOCKERHUB_IMAGE to namespace/repository and configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.' >&2
+              exit 1
+            fi
+          fi
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          build_tag="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          push_with_retry() {
+            local reference="$1" attempt output status
+            for attempt in 1 2 3; do
+              if output="$(docker push "$reference" 2>&1)"; then
+                printf '%s\n' "$output"
+                return 0
+              else
+                status=$?
+                printf '%s\n' "$output" >&2
+              fi
+              if [[ "$attempt" == 3 || "${output,,}" != *"unknown blob"* ]]; then
+                return "$status"
+              fi
+              printf 'Registry returned unknown blob for %s. Retrying in %s seconds.\n' "$reference" "$((attempt * 10))" >&2
+              sleep "$((attempt * 10))"
+            done
+          }
+          publish_image() {
+            local destination="$1"
+            docker tag patchplan:ci "$destination:$build_tag"
+            docker tag patchplan:ci "$destination:latest"
+            push_with_retry "$destination:$build_tag"
+            push_with_retry "$destination:latest"
+            printf 'Published `%s:latest` and `%s:%s`.\n' "$destination" "$destination" "$build_tag" >> "$GITHUB_STEP_SUMMARY"
+          }
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          publish_image "$image"
+          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+            publish_image "docker.io/$DOCKERHUB_IMAGE"
+          fi
+
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+
+      - name: Sync Docker Hub overview
+        if: inputs.publish && vars.DOCKERHUB_IMAGE != '' && steps.publish.outputs.published == 'true'
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_IMAGE }}
+          readme-filepath: README.dockerhub.md
+          enable-url-completion: true

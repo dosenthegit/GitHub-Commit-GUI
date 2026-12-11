@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll for scheduled Patchplan jobs
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

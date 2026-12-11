@@ -1,0 +1,12 @@
+[Unit]
+Description=Patchplan Linux agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/patchplan-agent/runner.py
+TimeoutStartSec=12h
+UMask=0077
+NoNewPrivileges=yes
+ProtectKernelLogs=yes

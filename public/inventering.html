@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patch management · Patchplan</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=2.0.98">
+  <script type="module" src="/inventering.js?v=2.0.98"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside id="sidebar" aria-label="Main menu">
+      <a class="brand" href="/"><span class="brand-icon" aria-hidden="true">P</span><span><b>Patchplan</b><small>Patch management</small></span></a>
+      <nav><div class="nav-caption">WORKSPACE</div><a href="/">Overview</a><a href="/#hosts">Host inventory</a><a href="/#agents">Agent status</a><a href="/patches" class="active" aria-current="page">Patch management</a><a href="/schedules">Scheduling</a><a href="/package-inventory">Package inventory</a><a href="/vulnerabilities">Vulnerabilities</a><div class="nav-caption lower">ADMINISTRATION</div><a href="/#guide">Rollout Status</a><a href="/reports">Reports</a><a href="/#history">Change history</a></nav>
+    </aside>
+    <div class="workspace">
+      <header id="topbar"><div class="crumb"><button type="button" class="icon-btn menu-toggle" data-menu-toggle aria-controls="sidebar" aria-expanded="false" aria-label="Menu"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>Patch management</b></div><div class="top-options"><span class="context"><i></i><span id="workspace-mode">Live workspace</span></span><button type="button" class="button theme-button" data-theme-toggle>Dark mode</button></div></header>
+      <main id="content">
+        <div class="page-head"><div><h1>Patch management</h1><p>Select reported patches and apply them to one or more hosts.</p></div><div class="actions">
+          <button type="button" class="button" id="refresh-inventory">Reload reports</button>
+        </div></div>
+        <div class="demo-banner" id="demo-inventory-banner" hidden>
+          <span><strong>Demo mode</strong> · Sample hosts and patches for exploring the inventory.</span>
+          <button type="button" class="button" id="open-live-inventory">Open live workspace</button>
+        </div>
+        <div class="actions patch-views" aria-label="Patch management views">
+          <a class="button" id="patch-view" href="/patches">Patches</a>
+          <a class="button" id="package-host-view" href="/patches?view=hosts">Hosts and installed packages</a>
+        </div>
+        <p id="inventory-alert" class="scheduler-message" role="status"></p>
+        <div id="inventory-content"></div>
+      </main>
+    </div>
+  </div>
+  <dialog id="install-dialog" aria-label="Install host updates"></dialog>
+  <dialog id="patch-dialog" aria-labelledby="patch-dialog-heading"></dialog>
+</body>
+</html>

@@ -1,0 +1,12 @@
+#!/sbin/openrc-run
+description="Rollback an unconfirmed Patchplan Go agent migration"
+command="/usr/local/lib/patchplan-agent-go/rollback-check-openrc"
+command_background="yes"
+pidfile="/run/patchplan-agent-go-rollback.pid"
+output_log="/var/log/patchplan-agent-go.log"
+error_log="/var/log/patchplan-agent-go.log"
+umask="0077"
+
+depend() {
+    need net
+}

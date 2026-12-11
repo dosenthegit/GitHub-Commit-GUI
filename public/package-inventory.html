@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Package inventory · Patchplan</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/package-inventory.js"></script>
+  <script type="module" src="/vulnerabilities.js?v=2.0.130"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside id="sidebar" aria-label="Main menu">
+      <a class="brand" href="/"><span class="brand-icon" aria-hidden="true">P</span><span><b>Patchplan</b><small>Patch management</small></span></a>
+      <nav><div class="nav-caption">WORKSPACE</div><a href="/">Overview</a><a href="/#hosts">Host inventory</a><a href="/#agents">Agent status</a><a href="/patches">Patch management</a><a href="/schedules">Scheduling</a><a href="/package-inventory" class="active" aria-current="page">Package inventory</a><a href="/vulnerabilities">Vulnerabilities</a><div class="nav-caption lower">ADMINISTRATION</div><a href="/#guide">Rollout Status</a><a href="/reports">Reports</a><a href="/#history">Change history</a></nav>
+    </aside>
+    <div class="workspace">
+      <header id="topbar"><div class="crumb"><button type="button" class="icon-btn menu-toggle" data-menu-toggle aria-controls="sidebar" aria-expanded="false" aria-label="Menu"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><b>Package inventory</b></div><div class="top-options"><span class="context"><i></i>Live workspace</span><button type="button" class="button theme-button" data-theme-toggle>Dark mode</button></div></header>
+      <main id="content">
+        <div class="page-head"><div><h1>Package inventory</h1><p>Browse reported Linux packages and Windows applications by host and installed version.</p></div><div class="actions">
+          <button type="button" class="button" id="refresh">Refresh</button>
+        </div></div>
+        <section class="panel space-top">
+          <div class="panel-head"><h2>Reported packages</h2></div>
+          <div class="filter-bar schedule-filters" id="inventory-filters">
+            <input id="inventory-query" type="search" aria-label="Search inventory" placeholder="Package, version, publisher or host…">
+          </div>
+          <div id="inventory-request" class="filter-bar schedule-filters"></div>
+          <p id="inventory-status" class="inventory-notes" role="status"></p><div id="inventory-list"></div>
+        </section>
+        <p id="message" class="scheduler-message" role="status"></p>
+      </main>
+    </div>
+  </div>
+  <dialog id="patch-dialog" aria-labelledby="package-hosts-title">
+    <div class="dialog-body">
+      <h2 id="package-hosts-title"></h2>
+      <div id="package-hosts-results" aria-live="polite"></div>
+      <form method="dialog" class="actions"><button class="button">Close</button></form>
+    </div>
+  </dialog>
+</body>
+</html>
