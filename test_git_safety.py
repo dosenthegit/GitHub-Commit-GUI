@@ -99,7 +99,7 @@ class GitSafetyTests(unittest.TestCase):
         self.file('a.txt', 'clean file\n')
         self.git('add', '.')
         self.git('commit', '-m', 'Fixture message ' + self.fake_token())
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
             self.assertTrue(any(f.path.startswith('Commit message ') and f.severity == 'block' for f in target.findings))
             with self.assertRaisesRegex(GitError, 'Push blocked'):
@@ -170,7 +170,7 @@ class GitSafetyTests(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-m', 'Next')
         (self.root / '.git/shallow').write_text(original + '\n')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             with self.assertRaisesRegex(GitError, 'shallow repository'):
                 self.repo.push_target()
         self.assertEqual(subprocess.check_output(['git', '--git-dir', str(remote), 'rev-parse', 'main']).decode().strip(), original)
@@ -183,7 +183,7 @@ class GitSafetyTests(unittest.TestCase):
         self.git('commit', '-m', 'Old secret fixture')
         self.git('rm', 'temporary.txt')
         self.git('commit', '-m', 'Removed fixture')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
             self.assertEqual(target.count, 2)
             self.assertFalse(target.files.strip())
@@ -206,7 +206,7 @@ class GitSafetyTests(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-m', 'Main progress')
         self.git('merge', '--no-ff', 'side', '-m', 'Merge side')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
         self.assertNotIn('side-only.txt', target.files)
         self.assertTrue(any(f.path == 'side-only.txt' and f.severity == 'block' for f in target.findings))
@@ -240,7 +240,7 @@ class GitSafetyTests(unittest.TestCase):
         self.file('a.txt', 'clean new content\n')
         self.git('add', 'a.txt')
         self.git('commit', '-m', 'Clean outgoing change')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
         self.assertEqual(target.count, 1)
         self.assertFalse(any(f.severity == 'block' for f in target.findings))
@@ -254,7 +254,7 @@ class GitSafetyTests(unittest.TestCase):
         replacement_blob = self.git('hash-object', '-w', '--stdin', data=b'replacement without credential\n')
         self.git('replace', original_blob, replacement_blob)
         self.assertEqual(self.git('cat-file', '-p', original_blob), 'replacement without credential')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
         self.assertTrue(any(f.severity == 'block' for f in target.findings))
 
@@ -318,7 +318,7 @@ class GitSafetyTests(unittest.TestCase):
         output = self.repo.commit(review, 'Approved file only')
         self.assertIn('WARNING:', output)
         self.assertIn('already exists locally', output)
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target()
             self.assertTrue(any(f.code == 'commit-changed-after-review' for f in target.findings))
             with self.assertRaisesRegex(GitError, 'Push blocked'):

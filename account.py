@@ -62,7 +62,7 @@ def command(args, *, data=None, env=None, timeout=12):
         # Git tests the current directory before applying ancestor ceilings;
         # the boundary must therefore be its parent, not the current directory.
         child_env['GIT_CEILING_DIRECTORIES'] = os.path.dirname(os.path.abspath(neutral))
-        proc = subprocess.Popen(external_command(args), cwd=neutral, env=child_env,
+        proc = subprocess.Popen(external_command(args, child_env), cwd=neutral, env=child_env,
                                 stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 **process_options(streaming=True))

@@ -11,7 +11,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = '2.5.6'
+VERSION = '2.6.0'
 RESOURCE_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 
 
@@ -80,15 +80,20 @@ def stop_process(process):
             pass
 
 
-def external_command(args):
-    # Resolve before changing child cwd. Windows CreateProcess otherwise searches
-    # the application/current directory before PATH, independent of child env.
-    if os.name == 'nt' and args and not os.path.isabs(args[0]):
-        path = shutil.which(args[0], path=external_env().get('PATH'))
-        if not path or not os.path.isabs(path) or not path.lower().endswith('.exe'):
-            raise FileNotFoundError(f'{args[0]} executable not found on PATH.')
-        return [path, *args[1:]]
-    return args
+def external_command(args, env=None):
+    """Resolve tools to absolute paths before a child changes directory.
+
+    Relative PATH entries are unsafe for repository commands: after Popen
+    changes cwd, an entry such as ``.`` could select an executable committed
+    in the project instead of the installed Git or GitHub CLI.
+    """
+    if not args or os.path.isabs(args[0]):
+        return args
+    path = shutil.which(args[0], path=external_env(env).get('PATH'))
+    if (not path or not os.path.isabs(path)
+            or (os.name == 'nt' and not path.lower().endswith('.exe'))):
+        raise FileNotFoundError(f'{args[0]} executable not found on an absolute PATH entry.')
+    return [path, *args[1:]]
 
 
 def open_url(url, new=2):

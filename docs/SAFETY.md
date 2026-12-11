@@ -1,6 +1,8 @@
 # Safety model and limits
 
-GitHub Commit GUI 2.5.6 is a local review/commit client with conservative checks. It is not a security sandbox, a complete secret scanner or a replacement for server-side repository controls.
+External Git and GitHub CLI commands are resolved to absolute executable paths before their working directory is changed. Relative `PATH` entries are rejected so a repository-local executable cannot replace the installed tool during a command. **Tag release** also checks that the working tree is clean, the local annotated tag identifies the reviewed commit, and the remote tag does not already exist. It pushes only the reviewed tag and never overwrites an existing tag.
+
+GitHub Commit GUI 2.6.0 is a local review/commit client with conservative checks. It is not a security sandbox, a complete secret scanner or a replacement for server-side repository controls.
 
 ## Optional review and scanning
 

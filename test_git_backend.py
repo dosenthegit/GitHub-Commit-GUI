@@ -181,9 +181,9 @@ class BackendTests(unittest.TestCase):
         self.repo.commit(self.repo.preview(['edit.txt']),'New')
         self.assertIn('1 ahead / 0 behind',self.repo.sync_status())
 
-    def test_fetch_rejects_non_github_remote(self):
+    def test_fetch_rejects_external_remote_helper(self):
         self.initial()
-        self.git('remote','add','origin','https://example.invalid/a/b')
+        self.git('remote','add','origin','ext::unsupported')
         with self.assertRaises(GitError): self.repo.fetch(lambda _: None)
 
     def test_partial_stage_commits_only_index(self):
@@ -235,7 +235,7 @@ class BackendTests(unittest.TestCase):
             subprocess.check_call(['git','init','--bare','-b','main',str(remote)],stdout=subprocess.DEVNULL)
             self.git('remote','add','origin',str(remote))
             # Local bare repository stands in for GitHub; production URL validation remains enabled.
-            with patch('git_backend.github_url',side_effect=lambda u:u):
+            with patch('git_backend.git_remote_url',side_effect=lambda u:u):
                 target=self.repo.push_target()
                 self.assertEqual(target.count,1); self.assertIn('edit.txt',target.files)
                 self.assertEqual(self.repo.push(target,lambda _:None),'')

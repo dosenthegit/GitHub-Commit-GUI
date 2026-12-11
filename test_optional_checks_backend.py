@@ -174,7 +174,7 @@ class OptionalChecksBackendTests(unittest.TestCase):
         self.git('add', 'old-secret.txt'); self.git('commit', '-m', 'Old message ' + self.token())
         (self.root / 'old-secret.txt').unlink()
         self.git('add', '-A'); self.git('commit', '-m', 'Remove fixture from current tree')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             checked = self.repo.push_target()
             self.assertTrue(checked.safety_checked)
             with self.assertRaisesRegex(GitError, 'Push blocked'):
@@ -192,7 +192,7 @@ class OptionalChecksBackendTests(unittest.TestCase):
         remote = self.remote()
         self.file('a.txt', 'outgoing\n')
         self.git('add', 'a.txt'); self.git('commit', '-m', 'Outgoing')
-        with patch('git_backend.github_url', side_effect=lambda url: url):
+        with patch('git_backend.git_remote_url', side_effect=lambda url: url):
             target = self.repo.push_target(safety_checks=False)
             peer = Path(self.tmp.name) / 'peer'
             subprocess.check_call(['git', 'clone', str(remote), str(peer)],

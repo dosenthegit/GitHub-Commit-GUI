@@ -226,7 +226,7 @@ def workspace_status(*, repository=False, busy=False, operation='', available=Fa
                                'Copy files into this repository to prepare the first commit.')
     if not remote:
         return WorkspaceStatus('success', 'Clean', 'Working tree clean',
-                               'Connect a GitHub origin on the Repository page when you are ready to publish.')
+                               'Connect a Git origin on the Repository page when you are ready to publish.')
 
     counts = re.match(r'^(?:Sync: )?(\d+) ahead / (\d+) behind(?:\s|$)', sync)
     if counts:

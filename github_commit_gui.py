@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
-from account import Account, detect_account, logout_account, env_token, refresh_workflow_access
+from account import Account, detect_account, logout_account, env_token, refresh_workflow_access, gh_env, command as account_command
 from safety import scan_blob
 
 from platform_support import (VERSION, RESOURCE_ROOT, settings_path, external_env,
@@ -26,7 +26,7 @@ from platform_support import (VERSION, RESOURCE_ROOT, settings_path, external_en
 
 from git_backend import (GitError, Change, Review, RemoteReview, Repository,
                          clean_text, display_path, safe_output, run, stream,
-                         github_url, change_kind, sensitive_path, operation,
+                         git_remote_url, github_repo_name, change_kind, sensitive_path, operation,
                          GitCancelled, transport_env)
 
 
@@ -287,7 +287,7 @@ class App(WorkspaceUI):
         elif self.current_page in ('workspace','repositories') and self.repo: self.refresh()
 
     def make_repositories(self, parent):
-        a=self.card(parent,'Open or create repository','Select a local project, clone from GitHub or initialize a new root folder.'); a.pack(fill='x',pady=(0,12))
+        a=self.card(parent,'Open or create repository','Select a local project, clone by URL or initialize a new root folder.'); a.pack(fill='x',pady=(0,12))
         bar=ttk.Frame(a,style='Inner.TFrame'); bar.pack(fill='x')
         self.button(bar,'Open root folder',self.open_repo,style='Primary.TButton')
         self.button(bar,'GitHub repositories',self.browse_github)
@@ -304,6 +304,10 @@ class App(WorkspaceUI):
         bar=ttk.Frame(c,style='Inner.TFrame'); bar.pack(fill='x')
         self.switch_btn=self.button(bar,'Switch branch',self.choose_branch)
         self.new_branch_btn=self.button(bar,'New branch',self.new_branch)
+        d=self.release_card=self.card(parent,'Release','Requires a clean working tree and a commit already on the GitHub branch. Publishes only an annotated version tag; the workflow prepares a draft release after its checks pass.'); d.pack(fill='x')
+        bar=ttk.Frame(d,style='Inner.TFrame'); bar.pack(fill='x')
+        self.release_tag_btn=self.button(bar,'Tag release…',self.prepare_release_tag,style='Primary.TButton')
+        self.release_history_btn=self.button(bar,'Release history…',self.show_release_history)
 
     def make_history(self,parent):
         panel=self.card(parent,'Local commit history','The latest 100 commits on the current branch. Read-only.'); panel.pack(fill='both',expand=True)
@@ -544,6 +548,154 @@ class App(WorkspaceUI):
                 self.set_text(self.log, warning + '\n', True)
                 messagebox.showwarning('Branch changed; refresh needed', warning, parent=self.window)
         self.task('Switching branch…',action,finish)
+
+    def prepare_release_tag(self):
+        if not self.require_repo(): return
+        repo = self.repo
+        self.task('Reading release version…', repo.suggested_release_tag,
+                  lambda tag: self.tag_release(tag) if self.repo is repo else None)
+
+    def show_release_history(self):
+        if not self.require_repo(): return
+        repo = self.repo
+
+        def show(result):
+            if self.repo is not repo: return
+            url, tags = result
+            if not tags:
+                messagebox.showinfo('Release history', 'No stable release tags found.', parent=self.window)
+                return
+            dlg = tk.Toplevel(self.window)
+            dlg.title('Release history')
+            dlg.geometry('800x460')
+            dlg.transient(self.window)
+            dlg.grab_set()
+            panel = self.card(dlg, 'Release history')
+            panel.pack(fill='both', expand=True, padx=12, pady=12)
+            columns = ('tag', 'state', 'local', 'remote', 'date')
+            tree = ttk.Treeview(panel, columns=columns, show='headings', selectmode='browse')
+            for key, title in zip(columns, ('Tag', 'State', 'Local commit', 'Remote commit', 'Local tag date')):
+                tree.heading(key, text=title)
+                tree.column(key, width=135)
+            scroll = ttk.Scrollbar(panel, orient='vertical', command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            bar = ttk.Frame(panel)
+            bar.pack(side='bottom', fill='x')
+            scroll.pack(side='right', fill='y')
+            tree.pack(fill='both', expand=True)
+            for tag, (local, local_head, remote, remote_head, date) in tags:
+                state = ('Different tags' if local and remote and local != remote else
+                         'On GitHub' if remote else 'Local only')
+                tree.insert('', 'end', iid=tag,
+                            values=(tag, state, local_head[:12], (remote_head or remote)[:12], date or '—'))
+
+            def selected(action):
+                if tree.selection():
+                    tag = tree.selection()[0]
+                    dlg.destroy()
+                    action(tag)
+
+            ttk.Button(bar, text='Retry local tag', command=lambda: selected(
+                lambda tag: self.tag_release(tag, retry=True))).pack(side='left')
+            ttk.Button(bar, text='Check build status', command=lambda: selected(
+                lambda tag: self.release_build_status(url, tag))).pack(side='left', padx=8)
+            ttk.Button(bar, text='Close', command=dlg.destroy).pack(side='right')
+            dlg.bind('<Escape>', lambda event: dlg.destroy())
+
+        self.task('Loading release history…', repo.release_tag_history, show)
+
+    def release_build_status(self, url, tag):
+        name = github_repo_name(url)
+        actions_url = f'https://github.com/{name}/actions'
+        fields = 'status,conclusion,url,headBranch'
+        gh_repo = 'github.com/' + name
+
+        def query(args):
+            result = account_command(['gh', *args], env=gh_env())
+            if result.returncode:
+                raise GitError(safe_output(result.stderr).strip() or 'GitHub CLI could not read release status.')
+            return json.loads(result.stdout)
+
+        def load():
+            run = release = None
+            try:
+                self.gh()
+                runs = query(['run', 'list', '--repo', gh_repo, '--branch', tag,
+                              '--event', 'push', '--workflow', 'build-release.yml',
+                              '--all', '--limit', '20', '--json', fields])
+                run = next((item for item in runs if item['headBranch'] in (tag, 'refs/tags/' + tag)), None)
+                issue = ''
+            except (GitError, OSError) as exc:
+                issue = safe_output(str(exc))
+            try:
+                release = query(['release', 'view', tag, '--repo', gh_repo, '--json', 'isDraft,url'])
+            except (GitError, OSError):
+                pass
+            return run, release, issue
+
+        def show(result):
+            run, release, issue = result
+            entries = {}
+            if issue:
+                self.set_text(self.log, issue + '\n', True)
+                entries['Build status unavailable · Open GitHub Actions'] = actions_url
+            if run:
+                entries[f"Build: {run['conclusion'] or run['status']}"] = run['url']
+            elif not issue:
+                entries['No matching build visible · Open GitHub Actions'] = actions_url
+            if release:
+                entries['Open draft release' if release['isDraft'] else 'Open published release'] = release['url']
+            refresh = 'Refresh build status'
+
+            def choose(label):
+                if label == refresh:
+                    self.release_build_status(url, tag)
+                else:
+                    self.open_release_link(entries[label], name)
+
+            self.select_dialog(f'Release {tag}', [*entries, refresh], choose)
+
+        self.task('Checking release build…', load, show)
+
+    @staticmethod
+    def open_release_link(url, name):
+        if url.startswith(f'https://github.com/{name}/'):
+            open_url(url)
+
+    def tag_release(self, suggested="", retry=False):
+        if self.busy or not self.require_repo(): return
+        if not self.status_available or self.changes or self.last_staged:
+            messagebox.showwarning('Release tag', 'Commit or discard all working and staged changes, then refresh before tagging a release.', parent=self.window)
+            return
+        tag = suggested if retry else simpledialog.askstring(
+            'Tag release', 'Stable release tag (vMAJOR.MINOR.PATCH):',
+            initialvalue=suggested, parent=self.window)
+        if tag is None: return
+        tag = tag.strip()
+        repo=self.repo
+        def review(target):
+            if self.repo is not repo: return
+            action = 'Publish existing' if target.local_tag_oid else 'Create and publish'
+            prompt=(f'{action} annotated tag {target.tag}?\n\n'
+                    f'GitHub repository: {target.url}\n'
+                    f'Branch: {target.branch}\n'
+                    f'Commit: {target.head[:12]}\n\n'
+                    'This sends only the tag. The configured GitHub workflow will build and test this version. '
+                    'If the checks pass, it creates a draft release for you to review and publish.')
+            if not messagebox.askyesno('Review release tag',prompt,parent=self.window): return
+            def finish(result):
+                self.set_text(self.log,result+'\n',True)
+                confirmed=result.startswith(f'Release tag {target.tag} was published to GitHub.')
+                self.record_workspace_activity(result, 'success' if confirmed else 'warning')
+                self.status.set('Release tag published.' if confirmed else 'Release tag needs checking.')
+                if confirmed:
+                    if messagebox.askyesno('Release tag', result + '\n\nCheck build status now?', parent=self.window):
+                        self.release_build_status(target.url, target.tag)
+                else:
+                    messagebox.showwarning('Release tag',result,parent=self.window)
+            self.task(f'Publishing {target.tag}…',lambda:repo.publish_release_tag(target,self.line),finish,
+                      lambda:self.refresh(),show_log=True)
+        self.task('Checking release tag…',lambda:repo.release_tag_target(tag, require_existing=retry),review,self.refresh,show_log=True)
 
 
     def readonly_text(self, parent):
@@ -1040,13 +1192,13 @@ class App(WorkspaceUI):
 
     def clone(self):
         if self.busy: return
-        value = simpledialog.askstring('Clone GitHub repository', 'GitHub repository (HTTPS or SSH):', parent=self.window)
+        value = simpledialog.askstring('Clone Git repository', 'Git repository (HTTPS or SSH):', parent=self.window)
         if not value: return
         self.clone_url(value)
 
     def clone_url(self,value):
         if self.busy: return
-        try: url = github_url(value)
+        try: url = git_remote_url(value)
         except GitError as exc:
             messagebox.showerror('Error', str(exc), parent=self.window); return
         parent = filedialog.askdirectory(title='Select destination folder for clone', parent=self.window)
@@ -1129,9 +1281,9 @@ class App(WorkspaceUI):
 
     def connect_origin(self):
         if not self.require_repo(): return
-        value = simpledialog.askstring('Connect origin', 'GitHub repository (HTTPS or SSH). Only when origin is missing:', parent=self.window)
+        value = simpledialog.askstring('Connect origin', 'Git repository (HTTPS or SSH). Only when origin is missing:', parent=self.window)
         if not value: return
-        try: url = github_url(value)
+        try: url = git_remote_url(value)
         except GitError as exc:
             messagebox.showerror('Error', str(exc), parent=self.window); return
         if not messagebox.askyesno('Connect origin', f'Add origin for:\n{self.repo.root}\n\n{url}\n\nExisting origin will not be overwritten.', parent=self.window): return
@@ -1143,7 +1295,7 @@ class App(WorkspaceUI):
             snapshot, warning = result
             if snapshot is not None: self.apply_snapshot(snapshot)
             else: self.status_failed()
-            self.record_workspace_activity('GitHub origin configured' + ('; local status needs refresh' if warning else ''),
+            self.record_workspace_activity('Git origin configured' + ('; local status needs refresh' if warning else ''),
                                            'warning' if warning else 'success')
             if warning:
                 self.set_text(self.log, warning + '\n', True)
@@ -1435,7 +1587,7 @@ class App(WorkspaceUI):
                     self.apply_snapshot(snapshot); self.status.set('Push completed.' if not warning else 'Push completed with warning. See Activity log.')
                 approved=self.review
                 self.task('Refreshing after push…',lambda:repo.snapshot(approved),refreshed,self.status_failed)
-            self.task('Pushing to GitHub…',lambda:repo.push(target,self.line),finish,self.refresh)
+            self.task('Pushing to origin…',lambda:repo.push(target,self.line),finish,self.refresh)
         self.task('Checking push target…',lambda:repo.push_target(safety_checks=options[1]),confirm)
 
 

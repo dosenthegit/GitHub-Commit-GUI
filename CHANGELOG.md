@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.6.0 — Release tracking and private Git servers
+
+- Suggest the version tag from the committed source and stop tags that would fail the included workflow version check.
+- Browse local and GitHub release tags, retry a local tag and inspect Actions build status with links to the run and release.
+- Add the matching changelog section to GitHub release drafts.
+- Clone, fetch and push over HTTPS or SSH to your own Git server.
+
+## 2.5.9 — Release tag checks
+
+- Require the release commit to be on the GitHub branch before sending its tag.
+- Disable submodule pushes during release tagging and distinguish retrying an existing local tag in the confirmation.
+
+## 2.5.8 — Release tags and clearer release guidance — 2026-12-11
+
+- Added **Repository → Tag release…** to review and publish an annotated stable version tag for the current clean commit. Only the exact tag is pushed; existing local or GitHub tags are never overwritten.
+- After GitHub confirms the tag, the app explains that the build workflow will prepare a draft release after its checks pass.
+- Simplified the README around installation, the everyday commit workflow and publishing a release. Expanded the build guide with app-based tagging and draft-release steps.
+
+## 2.5.7 — Absolute external tool lookup — 2026-12-11
+
+- Resolved Git and GitHub CLI to absolute executable paths before changing the child process working directory. Relative `PATH` entries can no longer select a same-named executable from a repository or temporary directory.
+- Kept the existing Windows `.exe` requirement and now reject unresolved or relative tool paths on every supported platform.
+
 ## 2.5.6 — Tcl lifecycle and safe shutdown — 2026-12-11
 
 - Fixed GUI/Tcl test teardown retaining interpreter reference cycles that could later be collected by a background Git thread. Timers, callbacks and interpreter references are released on the creating thread after owned workers stop.

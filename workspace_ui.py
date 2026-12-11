@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 from git_backend import (Change, display_path, change_kind, sensitive_path, safe_output,
-                         operation, GitCancelled)
+                         operation, GitCancelled, is_github_remote)
 from workspace import (FILTERS, CONFLICTS, has_staged, has_unstaged, filtered_changes,
                        grouped_rows, check_state, selection_totals, change_selection,
                        status_label, workspace_status)
@@ -650,12 +650,12 @@ class WorkspaceUI:
         else:
             self.review_state.set('Include all changes, folders, or individual files to begin.')
         remote = self.remote_name.get()
-        supported = remote.startswith(('https://github.com/', 'git@github.com:'))
+        supported = bool(remote and not remote.startswith(('(', '—')))
         self.push_btn.state(['!disabled'] if attached and self.status_available and self.last_head and supported and not conflicts else ['disabled'])
         self.push_btn.configure(style='Primary.TButton' if attached and self.status_available and self.last_head
             and supported and not conflicts and not ready and re.search(r'Sync: [1-9]\d* ahead',self.sync_summary.get()) else 'TButton')
         if not self.repo: hint = 'Open a repository to publish commits.'
-        elif not supported: hint = 'Configure a GitHub origin on the Repository page.'
+        elif not supported: hint = 'Configure a Git origin on the Repository page.'
         elif not attached: hint = 'Switch to a branch before pushing.'
         elif not self.last_head: hint = 'Create the first local commit before pushing.'
         else: hint = 'Check the live destination and every outgoing commit before publishing.'
@@ -666,6 +666,15 @@ class WorkspaceUI:
         self.update_btn.state(['!disabled'] if attached and self.status_available and self.last_head and supported and not self.changes else ['disabled'])
         self.switch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
         self.new_branch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
+        can_tag_release = bool(self.repo and self.status_available and attached and self.last_head
+                               and is_github_remote(remote) and not self.changes and not self.last_staged)
+        release_tag_btn = getattr(self, 'release_tag_btn', None)
+        if release_tag_btn is not None:
+            release_tag_btn.state(['!disabled'] if can_tag_release else ['disabled'])
+            if is_github_remote(remote):
+                self.release_card.pack(fill='x')
+            else:
+                self.release_card.pack_forget()
 
     def background_read(self, action, callback, cancel_event=None):
         cancel_event = cancel_event or threading.Event()

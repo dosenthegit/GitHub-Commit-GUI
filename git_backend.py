@@ -1,4 +1,5 @@
 """Git operations and immutable review snapshots; no GUI dependencies."""
+import ast
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ MAX_REVIEW_FILES = 20000
 MAX_SCAN_TOTAL = 128 * 1024 * 1024
 MAX_PUSH_COMMITS = 10000
 MAX_PUSH_BLOBS = 20000
+RELEASE_TAG_PATTERN = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z')
 
 class GitError(RuntimeError):
     pass
@@ -265,7 +267,7 @@ def _execute(args, cwd=None, env=None, data=None, timeout=120,
     """
     check_operation()
     env = dict(external_env(env), LC_ALL='C')
-    process = subprocess.Popen(external_command(args), cwd=cwd, env=env,
+    process = subprocess.Popen(external_command(args, env), cwd=cwd, env=env,
                                stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE if on_line is None else subprocess.STDOUT,
                                bufsize=0,
@@ -461,9 +463,42 @@ def github_url(value):
     value = value.strip()
     if re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?', value):
         return value.rstrip('/')
+    if re.fullmatch(r'ssh://git@github\.com(?::22)?/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', value):
+        return value
     if re.fullmatch(r'git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', value):
         return value
     raise GitError('Enter a GitHub URL: https://github.com/owner/repo.git or git@github.com:owner/repo.git.')
+
+
+def git_remote_url(value):
+    """Allow network Git transports without embedded credentials or helpers."""
+    value = value.strip()
+    host = r'(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])'
+    port = r'(?::[0-9]{1,5})?'
+    user = r'[A-Za-z0-9_][A-Za-z0-9_.-]*'
+    path = r'[A-Za-z0-9_~./%+-]+'
+    if value.startswith('https://'):
+        value = value.rstrip('/')
+    if any(re.fullmatch(pattern, value) for pattern in (
+        rf'https://{host}{port}/{path}',
+        rf'ssh://(?:{user}@)?{host}{port}/{path}',
+        rf'{user}@{host}:{path}',
+    )) and not value.endswith('/'):
+        return value
+    raise GitError('Enter an HTTPS or SSH Git URL without embedded passwords or tokens.')
+
+
+def is_github_remote(value):
+    try:
+        github_url(value)
+    except GitError:
+        return False
+    return True
+
+
+def github_repo_name(url):
+    url = github_url(url)
+    return re.split(r'github\.com(?::22)?[/:]', url, maxsplit=1)[1].removesuffix('.git')
 
 
 @dataclass(frozen=True)
@@ -514,6 +549,16 @@ class RemoteReview:
     files: str = ''
     findings: tuple = ()
     safety_checked: bool = True
+
+
+@dataclass(frozen=True)
+class ReleaseTagReview:
+    tag: str
+    message: str
+    branch: str
+    url: str
+    head: str
+    local_tag_oid: str = ''
 
 
 def change_kind(change):
@@ -635,9 +680,9 @@ class Repository:
         remote = self.git('remote', 'get-url', '--push', '--all', 'origin', allowed=(0, 2, 128))
         remote = clean_text(remote.stdout).strip() if remote.returncode == 0 else ''
         try:
-            remote = github_url(remote) if remote else '(no origin configured)'
+            remote = git_remote_url(remote) if remote else '(no origin configured)'
         except GitError:
-            remote = '(origin is not a supported GitHub URL; hidden)'
+            remote = '(origin is not a supported Git URL; hidden)'
         return branch, remote, self.changes(), self.staged(), self.sync_status()
 
     def add_paths(self, paths, index=None):
@@ -1168,7 +1213,7 @@ class Repository:
         urls = clean_text(result.stdout).splitlines()
         if result.returncode or len(urls) != 1:
             raise GitError('Origin must have exactly one '+('push-' if push else 'fetch-')+'URL. Configure or check origin under Repository.')
-        return github_url(urls[0])
+        return git_remote_url(urls[0])
 
     def fetch(self, on_line, *, refresh=True):
         url = self.remote_url()
@@ -1276,6 +1321,162 @@ class Repository:
             raise GitError('Repository changed during verification. Try again.')
         return RemoteReview(branch,url,head,remote,count,commits,self.range_files(head,remote),findings,
                             safety_checked=safety_checks)
+
+    @staticmethod
+    def validate_release_tag(tag):
+        if not isinstance(tag, str) or not RELEASE_TAG_PATTERN.fullmatch(tag):
+            raise GitError('Enter a stable release tag in vMAJOR.MINOR.PATCH format, for example v2.6.0.')
+        return tag
+
+    def _remote_tag_oid(self, url, tag):
+        ref = f'refs/tags/{tag}'
+        result = self.git('ls-remote', '--refs', '--exit-code', '--', url, ref, allowed=(0, 2), timeout=30)
+        if result.returncode == 2:
+            return ''
+        lines = clean_text(result.stdout).splitlines()
+        if not lines:
+            return ''
+        if len(lines) != 1:
+            raise GitError('GitHub returned an ambiguous result for this release tag.')
+        fields = lines[0].split('\t', 1)
+        if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r'[0-9a-f]{40,64}', fields[0]):
+            raise GitError('GitHub returned an invalid result for this release tag.')
+        return fields[0]
+
+    def _require_published_release_commit(self, url, branch, head):
+        remote = self.fetch_tip(url, branch)
+        if not remote or not self.ancestor(head, remote):
+            raise GitError('Publish this commit with Workspace → Review push before tagging the release.')
+
+    def suggested_release_tag(self, head=None):
+        head = head or self.head()
+        if not head:
+            raise GitError('Create a commit before tagging a release.')
+        workflow = self.git('show', head + ':.github/workflows/build-release.yml', allowed=(0, 128))
+        if workflow.returncode or b'platform_support import VERSION' not in workflow.stdout:
+            return ''
+        source = self.git('show', head + ':platform_support.py', max_output=256 * 1024).stdout
+        try:
+            assignments = [node.value for node in ast.parse(source).body
+                           if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id == 'VERSION'
+                                   for target in node.targets)]
+            version = ast.literal_eval(assignments[-1])
+            if not isinstance(version, str):
+                raise ValueError
+            return self.validate_release_tag('v' + version)
+        except (IndexError, ValueError, SyntaxError, GitError):
+            raise GitError('Set a stable VERSION string in the committed platform_support.py.') from None
+
+    def release_url(self):
+        return github_url(self.remote_url(push=True))
+
+    def release_tag_history(self):
+        url = self.release_url()
+        local = self.git('for-each-ref', '--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:short)',
+                         'refs/tags').stdout
+        remote = self.git('ls-remote', '--tags', '--', url).stdout
+        tags = {}
+        for line in clean_text(remote).splitlines():
+            oid, ref = line.split('\t', 1)
+            tag = ref.removeprefix('refs/tags/').removesuffix('^{}')
+            if RELEASE_TAG_PATTERN.fullmatch(tag):
+                row = tags.setdefault(tag, ['', '', '', '', ''])
+                row[3 if ref.endswith('^{}') else 2] = oid
+        for line in clean_text(local).splitlines():
+            ref, oid, peeled, date = line.split('\t')
+            tag = ref.removeprefix('refs/tags/')
+            if RELEASE_TAG_PATTERN.fullmatch(tag):
+                tags.setdefault(tag, ['', '', '', '', ''])[:2] = [oid, peeled or oid]
+                tags[tag][4] = date
+        ordered = sorted(tags.items(), key=lambda item: tuple(
+            (len(part), part) for part in item[0][1:].split('.')), reverse=True)
+        if self.release_url() != url:
+            raise GitError('GitHub destination changed while loading release history. Refresh and try again.')
+        return url, ordered
+
+    def release_tag_target(self, tag, *, require_existing=False):
+        """Prepare a release tag for the current clean commit and GitHub origin."""
+        tag = self.validate_release_tag(tag)
+        self.require_clean_worktree()
+        head, branch = self.head(), self.branch()
+        if not head:
+            raise GitError('Create a local commit before tagging a release.')
+        url = self.release_url()
+        suggestion = self.suggested_release_tag(head)
+        if suggestion and tag != suggestion:
+            raise GitError(f'The committed version requires tag {suggestion}.')
+        self._require_published_release_commit(url, branch, head)
+        ref = f'refs/tags/{tag}'
+        local = self.git('rev-parse', '--verify', ref, allowed=(0, 128))
+        local_oid = clean_text(local.stdout).strip() if local.returncode == 0 else ''
+        if require_existing and not local_oid:
+            raise GitError(f'No local tag {tag} to retry.')
+        if local_oid:
+            tag_type = clean_text(self.git('cat-file', '-t', local_oid).stdout).strip()
+            peeled = clean_text(self.git('rev-parse', '--verify', local_oid + '^{}').stdout).strip()
+            if tag_type != 'tag' or peeled != head:
+                raise GitError(f'Local tag {tag} already exists and does not identify this annotated release commit.')
+        remote_oid = self._remote_tag_oid(url, tag)
+        if remote_oid:
+            raise GitError(f'Remote tag {tag} already exists. Release tags are never overwritten.')
+        if (self.head(), self.branch(), self.release_url()) != (head, branch, url):
+            raise GitError('Branch, commit or GitHub destination changed during release-tag review. Try again.')
+        return ReleaseTagReview(tag, f'Release {tag}', branch, url, head, local_oid)
+
+    def publish_release_tag(self, expected, on_line):
+        """Create an annotated tag if needed, then publish only that tag."""
+        self.validate_release_tag(expected.tag)
+        self.require_clean_worktree()
+        if (self.branch(), self.release_url(), self.head()) != (expected.branch, expected.url, expected.head):
+            raise GitError('Branch, commit or GitHub destination changed. Review the release tag again.')
+
+        self._require_published_release_commit(expected.url, expected.branch, expected.head)
+        if self._remote_tag_oid(expected.url, expected.tag):
+            raise GitError(f'Remote tag {expected.tag} already exists. Release tags are never overwritten.')
+        ref = f'refs/tags/{expected.tag}'
+        local = self.git('rev-parse', '--verify', ref, allowed=(0, 128))
+        local_oid = clean_text(local.stdout).strip() if local.returncode == 0 else ''
+        if expected.local_tag_oid:
+            if local_oid != expected.local_tag_oid:
+                raise GitError('The local release tag changed after review. Review it again.')
+        elif local_oid:
+            raise GitError(f'Local tag {expected.tag} appeared after review. Review it again.')
+        else:
+            self.git('tag', '--annotate', '--message', expected.message, expected.tag, expected.head)
+            local_oid = clean_text(self.git('rev-parse', '--verify', ref).stdout).strip()
+
+        tag_type = clean_text(self.git('cat-file', '-t', local_oid).stdout).strip()
+        peeled = clean_text(self.git('rev-parse', '--verify', local_oid + '^{}').stdout).strip()
+        if tag_type != 'tag' or peeled != expected.head:
+            raise GitError('The annotated tag no longer identifies the reviewed commit. Nothing was pushed.')
+        if self._remote_tag_oid(expected.url, expected.tag):
+            raise GitError(f'Remote tag {expected.tag} appeared after review. It was not overwritten; the local tag remains.')
+        if (self.branch(), self.release_url(), self.head()) != (expected.branch, expected.url, expected.head):
+            raise GitError('Branch, commit or GitHub destination changed. The local tag remains; review again.')
+
+        failure = None
+        try:
+            _progress(f'Publishing release tag {expected.tag}...')
+            stream(['git', '-c', 'core.askPass=', 'push', '--progress', '--no-follow-tags', '--recurse-submodules=no', '--',
+                    expected.url, f'{local_oid}:{ref}'], on_line, self.root, self.env)
+        except GitError as exc:
+            failure = exc
+        try:
+            with operation(None, timeout=15):
+                remote_oid = self._remote_tag_oid(expected.url, expected.tag)
+        except (GitError, OSError) as exc:
+            if failure is not None:
+                raise type(failure)(f'{failure}\nThe release tag may have reached GitHub. Check the tag before retrying.') from failure
+            return f'Tag push was sent, but GitHub could not confirm it: {safe_output(exc)}. Check the tag before retrying.'
+        if remote_oid == local_oid:
+            message = f'Release tag {expected.tag} was published to GitHub. Check GitHub Actions for the release build.'
+            if failure is not None:
+                return message + f' Git reported an interrupted push, but GitHub confirms the tag exists. ({safe_output(failure)})'
+            return message
+        if failure is not None:
+            raise type(failure)(f'{failure}\nThe tag remains local; GitHub does not report the reviewed tag. Check the repository before retrying.') from failure
+        return f'Git reported success, but GitHub did not confirm tag {expected.tag}. The local tag remains; check the repository before retrying.'
 
     def push(self, expected, on_line):
         safety_checks = _bool_option(expected.safety_checked, 'Safety checks')
