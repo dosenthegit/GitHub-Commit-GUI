@@ -5,7 +5,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -16,10 +15,6 @@ from account import (Account, detect_account, logout_account, ssh_account,
 
 def result(code=0, stdout=b'', stderr=b''):
     return subprocess.CompletedProcess([], code, stdout, stderr)
-
-
-def included_user(name='example-user'):
-    return b'HTTP/2.0 200 OK\r\nX-OAuth-Scopes: repo\r\n\r\n' + json.dumps({'login': name}).encode()
 
 
 class AccountTests(unittest.TestCase):
@@ -33,14 +28,14 @@ class AccountTests(unittest.TestCase):
         self.which.stop(); self.env.stop()
 
     @patch('account.helper_account')
-    @patch('account.command', return_value=result(stdout=included_user()))
+    @patch('account.command', return_value=result(stdout=b'example-user\n'))
     def test_existing_cli(self, command, helper):
         self.assertEqual(detect_account().source, 'cli')
         self.assertEqual(detect_account().name, 'example-user')
         helper.assert_not_called()
         self.assertIn('--hostname', command.call_args.args[0])
 
-    @patch('account.command', return_value=result(stdout=included_user()))
+    @patch('account.command', return_value=result(stdout=b'example-user\n'))
     def test_environment_token(self, command):
         with patch.dict(os.environ, {'GH_TOKEN':'test-secret'}):
             a = detect_account()
@@ -182,11 +177,8 @@ class AccountIsolationTests(unittest.TestCase):
             os.chdir(self.repo)
             # Even the fresh neutral directory is placed under the malicious
             # repository; the Git discovery ceiling must prevent walking up.
-            # shutil is shared with the Windows command resolver, which also
-            # calls which() with an explicit path keyword.
             with patch('tempfile.tempdir', str(self.repo)), \
-                    patch('account.shutil.which', side_effect=lambda name, *args, **kwargs:
-                          which(name, *args, **kwargs) if name == 'git' else None), \
+                    patch('account.shutil.which', side_effect=lambda name: which(name) if name == 'git' else None), \
                     patch('account.urllib.request.build_opener') as opener:
                 opener.return_value.open.return_value.__enter__.return_value.read.return_value = b'{"login":"isolated-user"}'
                 account = detect_account()
@@ -222,21 +214,6 @@ class AccountIsolationTests(unittest.TestCase):
         self.assertEqual(payload['home'], str(self.home))
         self.assertEqual(payload['ssh'], '/test/agent.sock')
         self.assertEqual(payload['gh'], str(self.home / 'gh'))
-
-    def test_account_wait_can_be_cancelled_without_exposing_credentials(self):
-        from git_backend import operation, GitCancelled
-        cancel = threading.Event()
-        timer = threading.Timer(.15, cancel.set)
-        started = time.monotonic()
-        timer.start()
-        try:
-            with operation(cancel, timeout=10), self.assertRaises(GitCancelled) as error:
-                command([sys.executable, '-c',
-                         'import time; print("dummy-private-output", flush=True); time.sleep(20)'], timeout=10)
-        finally:
-            timer.cancel()
-        self.assertLess(time.monotonic() - started, 3)
-        self.assertNotIn('dummy-private-output', str(error.exception))
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group assertion')
     def test_timeout_stops_helper_descendants_and_does_not_expose_output(self):

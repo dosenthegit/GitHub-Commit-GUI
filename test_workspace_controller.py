@@ -6,15 +6,10 @@ tests do not initialize Tk and cannot verify layout, native bindings or dialogs.
 The separate test_gui.py suite covers those behaviors on a graphical desktop.
 """
 import os
-import queue
 import subprocess
 import tempfile
-import threading
-import time
 import unittest
-from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from github_commit_gui import App, THEMES
@@ -82,22 +77,6 @@ class Text(Widget):
 
     def focus_set(self):
         pass
-
-    def see(self, *args):
-        pass
-
-
-class Progress(Widget):
-    def __init__(self):
-        super().__init__()
-        self.starts = 0
-        self.stops = 0
-
-    def start(self, interval):
-        self.starts += 1
-
-    def stop(self):
-        self.stops += 1
 
 
 class Window:
@@ -219,9 +198,6 @@ class WorkspaceControllerTests(unittest.TestCase):
         a.row_scopes = {}; a.row_paths = {}; a.folder_ids = set()
         a._render_id = None; a._last_checkbox = None
         a.current_page = 'workspace'; a.history_head = None
-        a._workspace_operation = ''; a._workspace_activity = None
-        a._workspace_action_failed = False; a._workspace_checked_at = None
-        a._workspace_progress_active = False; a._workspace_modal = False
         for name in ('sync_summary', 'selection_hint', 'review_summary', 'push_hint',
                      'change_summary', 'count', 'status', 'review_state', 'author',
                      'coverage', 'empty_hint', 'selection_notice', 'info',
@@ -234,12 +210,8 @@ class WorkspaceControllerTests(unittest.TestCase):
                      'selection_menu', 'inspect_btn', 'clear_filters_btn', 'review_btn',
                      'commit_btn', 'unstage_btn', 'push_btn', 'origin_btn', 'fetch_btn',
                      'update_btn', 'switch_btn', 'new_branch_btn', 'identity_btn',
-                     'empty_label', 'count_label', 'notice_label', 'workspace_helpbar',
-                     'workspace_status_card', 'workspace_badge', 'workspace_headline',
-                     'workspace_detail', 'workspace_sync', 'workspace_activity',
-                     'workspace_checked', 'workspace_refresh'):
+                     'empty_label', 'count_label', 'notice_label', 'workspace_helpbar'):
             setattr(a, name, Widget())
-        a.workspace_progress = Progress()
         a.apply_snapshot(a.repo.snapshot())
 
     def tearDown(self):
@@ -260,42 +232,6 @@ class WorkspaceControllerTests(unittest.TestCase):
         a.message.value = 'Controller fixture commit'
         a.update_workflow_buttons()
         return a.review
-
-    def enable_task_harness(self):
-        """Use actual worker/poll/navigation methods without starting Tk."""
-        a = self.app
-        a.events = queue.Queue()
-        a.progress = Progress(); a.login_link = Widget(); a.log = Text()
-        a.buttons = [a.review_btn, a.commit_btn, a.push_btn]
-        a.update_account_buttons = Mock()
-        a.statusbar = Widget(); a.page_title = Widget(); a.refresh_btn = Widget()
-        a.page_host = Widget()
-        a.pages = {name: Widget() for name in ('workspace', 'repositories', 'logs')}
-        a.nav = {name: Widget() for name in a.pages}
-        a.workspace_layout_done = True
-
-    def drain_tasks(self):
-        """Pump actual worker results, including a callback's follow-up task."""
-        a = self.app
-        deadline = time.monotonic() + 15
-        while (a.busy or not a.events.empty()) and time.monotonic() < deadline:
-            a.poll()
-            time.sleep(.005)
-        self.assertFalse(a.busy, 'Background operation did not complete')
-        self.assertTrue(a.events.empty())
-
-    def enable_check_options(self):
-        a = self.app
-        a.exact_review = Variable(True); a.safety_checks = Variable(True)
-        a._check_options = (True, True)
-        a.exact_review_toggle = Widget(); a.safety_checks_toggle = Widget()
-        a.checks_hint_label = Widget()
-
-    def choose_check_options(self, exact, safety):
-        a = self.app
-        a.exact_review.set(exact); a.safety_checks.set(safety)
-        with patch.object(a, 'persist'):
-            a.checks_changed()
 
     def test_bulk_scope_and_visible_omissions_use_actual_controller_methods(self):
         a = self.app
@@ -548,364 +484,6 @@ class WorkspaceControllerTests(unittest.TestCase):
                 task.assert_not_called()
             self.assertEqual(config.read_bytes(), before)
             self.assertIs(a.review, approved)
-
-    def test_status_render_reads_cached_state_without_disturbing_approved_work(self):
-        a = self.app
-        approved = self.approve_fixture({'.hidden'})
-        a.sync_summary.set('Sync: 2 ahead / 1 behind • origin/main (local refs)')
-        selected, draft, epoch = set(a.selected), a.message.value, a.epoch
-        index_before = a.repo.git('diff', '--cached', '--raw', '-z').stdout
-        timers_before = dict(a.window.callbacks)
-        with patch.object(a.repo, 'git', side_effect=AssertionError('Render must not run Git')):
-            for _ in range(3):
-                a.render_workspace_status()
-        self.assertIs(a.review, approved)
-        self.assertEqual(a.selected, selected)
-        self.assertEqual(a.message.value, draft)
-        self.assertEqual(a.epoch, epoch)
-        self.assertEqual(a.window.callbacks, timers_before)
-        self.assertEqual(a.workspace_progress.starts, 0)
-        self.assertEqual(a.repo.git('diff', '--cached', '--raw', '-z').stdout, index_before)
-        self.assertEqual(a.workspace_sync.cget('text'), '2 ahead · 1 behind (local refs)')
-        self.assertEqual(a.workspace_headline.cget('text'), 'Ready to commit')
-
-    def test_operation_failure_survives_successful_recovery_refresh(self):
-        a = self.app
-        self.enable_task_harness()
-        self.approve_fixture({'.hidden'})
-        token = 'ghp_' + 'Z' * 36
-        def fail():
-            raise RuntimeError('Fixture failure with ' + token)
-        with patch('github_commit_gui.messagebox.showerror') as error:
-            a.task('Creating local commit…', fail, error_callback=a.refresh)
-            self.drain_tasks()
-        error.assert_called_once()
-        self.assertTrue(a.status_available)
-        self.assertTrue(a._workspace_action_failed)
-        self.assertEqual(a._workspace_activity[1], 'error')
-        self.assertIn('Commit did not complete', a.workspace_activity.cget('text'))
-        self.assertEqual(a.workspace_headline.cget('text'), 'Last operation failed')
-        self.assertNotIn(token, a.workspace_activity.cget('text'))
-        self.assertNotIn(token, a.log.value)
-        self.assertEqual(a.message.value, 'Controller fixture commit')
-
-    def test_actual_commit_success_remains_when_followup_status_read_fails(self):
-        a = self.app
-        self.enable_task_harness()
-        self.approve_fixture({'.hidden'})
-        initial_head = a.repo.head()
-        original_snapshot = a.repo.snapshot
-        calls = []
-        def snapshot(review=None):
-            calls.append(review)
-            if len(calls) > 1:
-                raise RuntimeError('Fixture post-commit status failure')
-            return original_snapshot(review)
-        with patch.object(a.repo, 'snapshot', side_effect=snapshot), \
-                patch('github_commit_gui.messagebox.askyesno', return_value=True), \
-                patch('github_commit_gui.messagebox.showerror') as error:
-            a.do_commit()
-            self.drain_tasks()
-        error.assert_called_once()
-        self.assertNotEqual(a.repo.head(), initial_head)
-        self.assertEqual(self.git('log', '-1', '--format=%s'), 'Controller fixture commit')
-        self.assertEqual(self.git('show', 'HEAD:.hidden'), 'ordinary hidden file')
-        self.assertEqual(a._workspace_activity[:2], ('Local commit created', 'success'))
-        self.assertFalse(a._workspace_action_failed)
-        self.assertFalse(a.status_available)
-        self.assertEqual(a.workspace_headline.cget('text'), 'Refresh required')
-        self.assertIn('Local commit created', a.workspace_activity.cget('text'))
-
-    def test_failed_push_is_not_erased_when_recovery_invalidates_local_review(self):
-        a = self.app
-        self.enable_task_harness()
-        self.approve_fixture({'.hidden'})
-        def fail_after_external_edit():
-            (self.path / '.hidden').write_text('Edited while a network operation was running\n')
-            raise RuntimeError('Fixture push rejection')
-        with patch('github_commit_gui.messagebox.showerror'):
-            a.task('Pushing to GitHub…', fail_after_external_edit, error_callback=a.refresh)
-            self.drain_tasks()
-        self.assertTrue(a.status_available)
-        self.assertIsNone(a.review)
-        self.assertTrue(a._workspace_action_failed)
-        self.assertEqual(a._workspace_activity[1], 'error')
-        self.assertIn('Push did not complete', a.workspace_activity.cget('text'))
-        self.assertEqual(a.workspace_headline.cget('text'), 'Last operation failed')
-
-    def test_cancelled_commit_and_push_never_record_completed_operations(self):
-        a = self.app
-        self.enable_task_harness()
-        approved = self.approve_fixture({'.hidden'})
-        a.record_workspace_activity('Review approved', 'success')
-        previous = a._workspace_activity
-        initial_head = a.repo.head()
-        with patch('github_commit_gui.messagebox.askyesno', return_value=False), \
-                patch.object(a.repo, 'commit') as commit:
-            a.do_commit()
-            self.drain_tasks()
-        commit.assert_not_called()
-        self.assertEqual(a._workspace_activity, previous)
-        self.assertIs(a.review, approved)
-        with patch.object(a.repo, 'push_target', return_value=SimpleNamespace(count=1)), \
-                patch.object(a, 'remote_dialog', return_value=False), \
-                patch.object(a.repo, 'push') as push:
-            a.do_push()
-            self.drain_tasks()
-        push.assert_not_called()
-        self.assertEqual(a._workspace_activity, previous)
-        self.assertEqual(a.repo.head(), initial_head)
-        self.assertEqual(a.message.value, 'Controller fixture commit')
-
-    def test_stale_auto_refresh_does_not_change_last_check_or_activity(self):
-        a = self.app
-        approved = self.approve_fixture({'.hidden'})
-        a.record_workspace_activity('Review approved', 'success')
-        previous = a._workspace_activity
-        old_check = a._workspace_checked_at = datetime(2000, 1, 1)
-        snapshot = a.repo.snapshot(approved)
-        a.finish_auto(a.repo, a.epoch - 1, approved, snapshot, None)
-        self.assertEqual(a._workspace_checked_at, old_check)
-        self.assertEqual(a._workspace_activity, previous)
-        a.window.grab = object()
-        a.finish_auto(a.repo, a.epoch, approved, snapshot, None)
-        self.assertEqual(a._workspace_checked_at, old_check)
-        a.window.grab = None
-        a.finish_auto(a.repo, a.epoch, approved, snapshot, None)
-        self.assertNotEqual(a._workspace_checked_at, old_check)
-        self.assertEqual(a._workspace_activity, previous)
-        self.assertIs(a.review, approved)
-        self.assertEqual(a.selected, {'.hidden'})
-
-    def test_switching_repository_clears_previous_outcome(self):
-        a = self.app
-        a.record_workspace_activity('Push did not complete; check Activity log', 'error')
-        previous_repo = a.repo
-        other = self.path / 'other-project'; other.mkdir()
-        subprocess.check_call(['git', '-C', str(other), 'init', '-b', 'main'],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        a.repo = Repository(other)
-        a.apply_snapshot(a.repo.snapshot())
-        self.assertIsNot(a.repo, previous_repo)
-        self.assertIsNone(a._workspace_activity)
-        self.assertFalse(a._workspace_action_failed)
-        self.assertEqual(a.workspace_headline.cget('text'), 'Add your first files')
-        self.assertNotIn('Push did not complete', a.workspace_activity.cget('text'))
-
-    def test_task_progress_runs_once_and_stops_before_completion_callback(self):
-        a = self.app
-        self.enable_task_harness()
-        gate = threading.Event()
-        observed = []
-        def work():
-            if not gate.wait(5):
-                raise RuntimeError('Fixture gate timed out')
-            return 'read complete'
-        def completed(value):
-            observed.append((value, a.busy, a._workspace_progress_active))
-        a.task('Reading Git status…', work, completed)
-        try:
-            for _ in range(3):
-                a.render_workspace_status()
-            self.assertEqual(a.workspace_progress.starts, 1)
-            self.assertEqual(a.workspace_headline.cget('text'), 'Reading Git status…')
-            self.assertIn('paused', a.workspace_refresh.cget('text'))
-        finally:
-            gate.set()
-        self.drain_tasks()
-        self.assertEqual(observed, [('read complete', False, False)])
-        self.assertEqual(a.workspace_progress.stops, 1)
-        self.assertEqual(a.workspace_progress.cget('value'), 0)
-
-    def test_workspace_navigation_hides_only_its_duplicate_bottom_status(self):
-        a = self.app
-        self.enable_task_harness()
-        a.navigate('workspace')
-        self.assertFalse(a.statusbar.managed)
-        a.navigate('repositories')
-        self.assertTrue(a.statusbar.managed)
-        a.navigate('logs')
-        self.assertTrue(a.statusbar.managed)
-        a.navigate('workspace')
-        self.assertFalse(a.statusbar.managed)
-        self.assertTrue(a.pages['workspace'].managed)
-        self.assertFalse(a.pages['logs'].managed)
-
-    def test_all_check_combinations_create_real_commits_with_correct_plan_mode(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        for exact, safety in ((True, True), (True, False), (False, True), (False, False)):
-            with self.subTest(exact_review=exact, safety_checks=safety):
-                self.choose_check_options(exact, safety)
-                name = f'mode-{int(exact)}-{int(safety)}.txt'
-                (self.path / name).write_text('ordinary test content\n')
-                a.apply_snapshot(a.repo.snapshot())
-                a.set_selected({name}); a.message.value = 'Test commit options'
-                a.update_workflow_buttons()
-                if exact:
-                    self.assertTrue(a.commit_btn.instate(['disabled']))
-                    a.review = a.repo.preview((name,), safety_checks=safety)
-                    a.update_workflow_buttons()
-                else:
-                    self.assertIsNone(a.review)
-                self.assertTrue(a.commit_btn.instate(['!disabled']))
-                with patch.object(a.repo, 'commit', wraps=a.repo.commit) as commit, \
-                        patch.object(a, 'safety_confirmation', side_effect=AssertionError('No findings expected')), \
-                        patch('github_commit_gui.messagebox.askyesno', return_value=True) as confirm, \
-                        patch('github_commit_gui.messagebox.showerror', side_effect=AssertionError('Unexpected commit error')):
-                    a.do_commit(); self.drain_tasks()
-                plan = commit.call_args.args[0]
-                self.assertEqual(plan.safety_checked, safety)
-                self.assertEqual(plan.details_prepared, exact)
-                self.assertEqual(self.git('show', 'HEAD:' + name), 'ordinary test content')
-                self.assertEqual(set(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()), {name})
-                prompt = confirm.call_args.args[1]
-                self.assertIn('File review: approved' if exact else 'Exact review: off', prompt)
-                self.assertIn('Safety checks: on' if safety else 'Safety checks: off — not scanned', prompt)
-                self.assertIn('other changed file(s) stay outside', prompt)
-                self.assertIsNone(a.review)
-
-    def test_changing_checks_invalidates_approval_but_busy_or_modal_changes_revert(self):
-        a = self.app
-        self.enable_check_options()
-        approved = self.approve_fixture({'.hidden'})
-        original_epoch, draft = a.epoch, a.message.value
-        with patch.object(a, 'persist') as persist:
-            for busy, grab in ((True, None), (False, object())):
-                a.busy, a.window.grab = busy, grab
-                a.exact_review.set(False); a.safety_checks.set(False)
-                a.checks_changed()
-                self.assertEqual(a.check_options(), (True, True))
-                self.assertIs(a.review, approved)
-                self.assertEqual(a.epoch, original_epoch)
-            persist.assert_not_called()
-            a.busy = False; a.window.grab = None
-            a.exact_review.set(False); a.checks_changed()
-            self.assertIsNone(a.review)
-            self.assertEqual(a.epoch, original_epoch + 1)
-            persist.assert_called_once()
-        self.assertEqual(a.selected, {'.hidden'})
-        self.assertEqual(a.message.value, draft)
-        a.review = a.repo.preview(('.hidden',))
-        self.choose_check_options(False, False)
-        self.assertIsNone(a.review)
-        self.assertEqual(a.selected, {'.hidden'})
-        self.assertEqual(a.message.value, draft)
-        a.busy = True; a.update_workflow_buttons()
-        self.assertTrue(a.exact_review_toggle.instate(['disabled']))
-        self.assertTrue(a.safety_checks_toggle.instate(['disabled']))
-        a.busy = False; a.update_workflow_buttons()
-        self.assertTrue(a.exact_review_toggle.instate(['!disabled']))
-        self.assertTrue(a.safety_checks_toggle.instate(['!disabled']))
-
-    def test_direct_commit_blocks_enabled_token_scan_and_skips_all_scanners_when_disabled(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        token = 'ghp_' + 'Z' * 36
-        name = 'token-fixture.txt'
-        (self.path / name).write_text(token + '\n')
-        a.apply_snapshot(a.repo.snapshot()); a.set_selected({name})
-        a.message.value = 'Token fixture ' + token
-        self.choose_check_options(False, True)
-        head = a.repo.head()
-        with patch.object(a, 'safety_confirmation', return_value=False) as safety, \
-                patch('github_commit_gui.messagebox.askyesno', return_value=True) as confirm, \
-                patch('github_commit_gui.messagebox.showerror', side_effect=AssertionError('Unexpected error')):
-            a.do_commit(); self.drain_tasks()
-        self.assertTrue(any(f.severity == 'block' for f in safety.call_args.args[0]))
-        confirm.assert_not_called()
-        self.assertEqual(a.repo.head(), head)
-        self.assertEqual(a.selected, {name})
-        self.assertIsNone(a.review)
-        self.choose_check_options(False, False)
-        with patch('github_commit_gui.scan_blob', side_effect=AssertionError('Message scan is disabled')), \
-                patch('git_backend.scan_blob', side_effect=AssertionError('Backend scans are disabled')), \
-                patch.object(a.repo, 'scan_records', side_effect=AssertionError('Blob scan is disabled')), \
-                patch.object(a, 'safety_confirmation', side_effect=AssertionError('No scan findings expected')), \
-                patch('github_commit_gui.messagebox.askyesno', return_value=True), \
-                patch('github_commit_gui.messagebox.showerror', side_effect=AssertionError('Unexpected error')):
-            a.do_commit(); self.drain_tasks()
-        self.assertNotEqual(a.repo.head(), head)
-        self.assertEqual(self.git('show', 'HEAD:' + name), token)
-        self.assertIn(token, self.git('log', '-1', '--format=%s'))
-        self.assertNotIn(token, a.log.value)
-
-    def test_direct_staged_commit_preserves_further_working_edits(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        self.git('add', '.hidden')
-        (self.path / '.hidden').write_text('further working changes\n')
-        a.apply_snapshot(a.repo.snapshot())
-        self.choose_check_options(False, True)
-        a.message.value = 'Direct staged commit'; a.update_workflow_buttons()
-        self.assertEqual(a.active_selection(), {'.hidden'})
-        self.assertTrue(a.commit_btn.instate(['!disabled']))
-        with patch.object(a.repo, 'commit', wraps=a.repo.commit) as commit, \
-                patch('github_commit_gui.messagebox.askyesno', return_value=True) as confirm, \
-                patch('github_commit_gui.messagebox.showerror', side_effect=AssertionError('Unexpected error')):
-            a.do_commit(); self.drain_tasks()
-        self.assertEqual(commit.call_args.args[0].mode, 'staged')
-        self.assertFalse(commit.call_args.args[0].details_prepared)
-        self.assertEqual(self.git('show', 'HEAD:.hidden'), 'ordinary hidden file')
-        self.assertEqual((self.path / '.hidden').read_text(), 'further working changes\n')
-        self.assertIn('Further working edits in 1 staged file(s)', confirm.call_args.args[1])
-        self.assertFalse(a.last_staged)
-        self.assertIn('.hidden', {c.path for c in a.changes})
-
-    def test_direct_warning_confirmation_can_cancel_without_approving_or_committing(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        self.choose_check_options(False, True)
-        a.set_selected({'.env'}); a.message.value = 'Keep draft if cancelled'
-        head = a.repo.head()
-        with patch.object(a, 'safety_confirmation', return_value=False) as safety, \
-                patch.object(a, 'review_dialog') as detailed, \
-                patch('github_commit_gui.messagebox.askyesno') as confirm:
-            a.do_commit(); self.drain_tasks()
-        findings = safety.call_args.args[0]
-        self.assertTrue(findings)
-        self.assertTrue(all(f.severity == 'warning' for f in findings))
-        detailed.assert_not_called(); confirm.assert_not_called()
-        self.assertEqual(a.repo.head(), head)
-        self.assertEqual(a.selected, {'.env'})
-        self.assertEqual(a.message.value, 'Keep draft if cancelled')
-        self.assertIsNone(a.review)
-        self.assertFalse(a.repo.staged())
-
-    def test_mode_drift_during_final_confirmation_cannot_commit_prepared_plan(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        self.choose_check_options(False, True)
-        a.set_selected({'.hidden'}); a.message.value = 'Keep after option drift'
-        head = a.repo.head()
-        def change_option(*args, **kwargs):
-            # Native modal grabs prevent this interaction; simulate external state drift.
-            a.safety_checks.set(False)
-            return True
-        with patch('github_commit_gui.messagebox.askyesno', side_effect=change_option), \
-                patch('github_commit_gui.messagebox.showwarning') as warning, \
-                patch.object(a.repo, 'commit') as commit:
-            a.do_commit(); self.drain_tasks()
-        commit.assert_not_called(); warning.assert_called_once()
-        self.assertEqual(a.repo.head(), head)
-        self.assertFalse(a.repo.staged())
-        self.assertEqual(a.message.value, 'Keep after option drift')
-
-    def test_push_still_requires_destination_confirmation_with_safety_off(self):
-        a = self.app
-        self.enable_task_harness(); self.enable_check_options()
-        for safety in (True, False):
-            with self.subTest(safety_checks=safety):
-                self.choose_check_options(False, safety)
-                target = SimpleNamespace(count=1, safety_checked=safety)
-                with patch.object(a.repo, 'push_target', return_value=target) as prepare, \
-                        patch.object(a, 'remote_dialog', return_value=False) as dialog, \
-                        patch.object(a.repo, 'push') as push:
-                    a.do_push(); self.drain_tasks()
-                prepare.assert_called_once_with(safety_checks=safety)
-                self.assertIs(dialog.call_args.args[0], target)
-                self.assertEqual(dialog.call_args.args[1], 'Review push')
-                push.assert_not_called()
 
 
 if __name__ == '__main__':

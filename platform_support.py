@@ -11,7 +11,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = '2.5.6'
+VERSION = '2.5.0'
 RESOURCE_ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 
 
@@ -102,23 +102,18 @@ def open_url(url, new=2):
 
 
 def tool_report():
-    # Import at call time: the shared runner itself imports platform helpers.
-    from git_backend import run, GitError, GitCancelled, check_operation
     results = {}
     for name in ('git', 'gh', 'ssh'):
-        check_operation()
         path = shutil.which(name)
         if not path:
             results[name] = ('Missing', '')
             continue
         try:
-            proc = run([path, '-V' if name == 'ssh' else '--version'], timeout=5,
-                       env=external_env(), allowed=tuple(range(256)), max_output=65536)
+            proc = subprocess.run([path, '-V' if name == 'ssh' else '--version'],
+                                  capture_output=True, timeout=5, env=external_env(), **process_options())
             lines = (proc.stdout + proc.stderr).decode('utf-8', 'replace').splitlines()
             results[name] = (lines[0][:180] if proc.returncode == 0 and lines else 'Installed; version check failed', path)
-        except GitCancelled:
-            raise
-        except (OSError, subprocess.TimeoutExpired, GitError):
+        except (OSError, subprocess.TimeoutExpired):
             results[name] = ('Installed; version check failed', path)
     return results
 

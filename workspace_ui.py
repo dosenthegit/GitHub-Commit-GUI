@@ -2,62 +2,19 @@
 import os
 import re
 import threading
-import time
-from datetime import datetime
 from pathlib import PurePosixPath
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from git_backend import (Change, display_path, change_kind, sensitive_path, safe_output,
-                         operation, GitCancelled)
+from git_backend import Change, display_path, change_kind, sensitive_path, safe_output
 from workspace import (FILTERS, CONFLICTS, has_staged, has_unstaged, filtered_changes,
                        grouped_rows, check_state, selection_totals, change_selection,
-                       status_label, workspace_status)
-
-
-# These are application-owned titles, never Git output or user content. Routine
-# snapshot checks must not replace the outcome of an actual commit or push.
-STATUS_CHECK_TASKS = frozenset(('Reading Git status…', 'Refreshing after commit…',
-                                'Refreshing after push…'))
-WORKSPACE_FAILURES = {
-    'Preparing exact review and safety checks…': 'Review could not be prepared',
-    'Preparing exact review…': 'Review could not be prepared',
-    'Preparing commit and safety checks…': 'Commit preparation did not complete',
-    'Preparing commit…': 'Commit preparation did not complete',
-    'Checking reviewed versions and remaining changes…': 'Commit check did not complete',
-    'Creating local commit…': 'Commit did not complete; check Activity log',
-    'Checking push target…': 'Push check did not complete',
-    'Pushing to GitHub…': 'Push did not complete; check Activity log',
-    'Fetching origin…': 'Fetch did not complete',
-    'Checking incoming commits…': 'Update check did not complete',
-    'Updating from origin…': 'Update did not complete; check Activity log',
-    'Unstaging…': 'Unstage did not complete',
-    'Switching branch…': 'Branch change did not complete',
-    'Connecting origin…': 'Origin could not be connected',
-    'Saving repository identity…': 'Commit identity could not be saved',
-    'Opening repository…': 'Repository could not be opened',
-    'Cloning repository…': 'Repository could not be cloned',
-    'Initializing local Git repository…': 'Repository could not be initialized',
-}
+                       status_label)
 
 
 class WorkspaceUI:
-    def modal_active(self):
-        """Query Tcl directly: native dialogs are not Python widget objects."""
-        window = self.window
-        if hasattr(window, 'tk'):
-            try:
-                return bool(window.tk.call('grab', 'current', window._w))
-            except tk.TclError:
-                return False
-        # Lightweight controller hosts can supply the public Tk-compatible API.
-        return window.grab_current() is not None
-
     def init_workspace(self):
         self.folder_view = tk.BooleanVar(value=self.settings.get('folder_view', True) is not False)
-        self.exact_review = tk.BooleanVar(value=self.settings.get('exact_review', True) is not False)
-        self.safety_checks = tk.BooleanVar(value=self.settings.get('safety_checks', True) is not False)
-        self._check_options = self.check_options()
         self.selection_notice = tk.StringVar()
         self.coverage = tk.StringVar()
         self.empty_hint = tk.StringVar()
@@ -70,14 +27,12 @@ class WorkspaceUI:
         self._identity = ('', '')
         self.status_available = False
         self._removed_selection = 0
-        self._workspace_operation = ''
-        self._workspace_activity = None
-        self._workspace_action_failed = False
-        self._workspace_checked_at = None
-        self._workspace_progress_active = False
-        self._workspace_modal = False
 
     def make_workspace(self, outer):
+        context = ttk.Frame(outer, style='Card.TFrame', padding=(12, 8))
+        context.pack(fill='x', pady=(0, 10))
+        ttk.Label(context, textvariable=self.sync_summary, style='Card.TLabel',
+                  wraplength=850).pack(anchor='w', fill='x')
         pane = ttk.Panedwindow(outer, orient='horizontal')
         pane.pack(fill='both', expand=True)
         top = self.card(pane, '1   Choose changes')
@@ -177,16 +132,6 @@ class WorkspaceUI:
         self.workspace_scroll = canvas
         bottom = self.card(content, '2   Review & commit'); bottom.configure(padding=12)
         bottom.pack(fill='x', pady=(0, 10))
-        options = ttk.Frame(bottom, style='Inner.TFrame'); options.pack(fill='x', pady=(2, 5))
-        self.exact_review_toggle = ttk.Checkbutton(options, text='Exact review', variable=self.exact_review,
-                                                 command=self.checks_changed)
-        self.exact_review_toggle.pack(side='left', padx=(0, 16))
-        self.safety_checks_toggle = ttk.Checkbutton(options, text='Safety checks', variable=self.safety_checks,
-                                                  command=self.checks_changed)
-        self.safety_checks_toggle.pack(side='left')
-        self.buttons.extend((self.exact_review_toggle, self.safety_checks_toggle))
-        self.checks_hint_label = ttk.Label(bottom, style='CardMuted.TLabel', wraplength=350)
-        self.checks_hint_label.pack(anchor='w', fill='x', pady=(0, 8))
         self.review_state_label = ttk.Label(bottom, textvariable=self.review_state, style='CardMuted.TLabel', wraplength=350)
         self.review_state_label.pack(anchor='w', pady=(0, 5))
         reviewbar = ttk.Frame(bottom, style='Inner.TFrame'); reviewbar.pack(fill='x')
@@ -214,12 +159,11 @@ class WorkspaceUI:
         self.push_hint_label.pack(anchor='w', pady=(0, 5))
         pushbar = ttk.Frame(publish, style='Inner.TFrame'); pushbar.pack(fill='x')
         self.push_btn = self.button(pushbar, 'Review push', self.do_push)
-        self.make_workspace_status(content)
         self.workspace_pane = pane; self.workspace_layout_done = False
         top.bind('<Configure>', lambda e: self.wrap_labels(e.width - 30, (self.selection_hint_label,
             self.coverage_label, self.notice_label)))
         bottom.bind('<Configure>', lambda e: self.wrap_labels(e.width - 28, (self.review_state_label,
-            self.approved_label, self.author_label, self.push_hint_label, self.checks_hint_label)))
+            self.approved_label, self.author_label, self.push_hint_label)))
         def wheel(event):
             direction = -1 if getattr(event, 'num', None) == 4 or getattr(event, 'delta', 0) > 0 else 1
             if content.winfo_reqheight() > canvas.winfo_height(): canvas.yview_scroll(direction * 3, 'units')
@@ -233,157 +177,6 @@ class WorkspaceUI:
         for var in (self.search, self.filter, self.hidden_only):
             var.trace_add('write', lambda *_: self.schedule_render())
         self.folder_view.trace_add('write', self.view_changed)
-
-    def check_options(self):
-        # Older settings and malformed values default to both checks enabled.
-        exact = getattr(self, 'exact_review', None)
-        safety = getattr(self, 'safety_checks', None)
-        return (exact.get() is not False if exact is not None else True,
-                safety.get() is not False if safety is not None else True)
-
-    def checks_changed(self):
-        previous = getattr(self, '_check_options', (True, True))
-        if self.busy or self.modal_active():
-            self.exact_review.set(previous[0]); self.safety_checks.set(previous[1])
-            return
-        current = self.check_options()
-        if current == previous: return
-        self._check_options = current
-        self.epoch += 1
-        self.invalidate()
-        self.update_workflow_buttons()
-        if self.persist() is False:
-            self.record_workspace_activity('Options apply to this session; settings could not be saved', 'warning')
-
-    def matching_review(self):
-        if self.review and self.review.safety_checked == self.check_options()[1]:
-            return self.review
-        return None
-
-    def update_check_controls(self):
-        exact, safety = self.check_options()
-        for name in ('exact_review_toggle', 'safety_checks_toggle'):
-            control = getattr(self, name, None)
-            if control is not None: control.state(['disabled'] if self.busy else ['!disabled'])
-        label = getattr(self, 'checks_hint_label', None)
-        if label is not None:
-            if exact and safety:
-                text = 'Require file review before commit. Safety scans also cover outgoing commits.'
-            elif safety:
-                text = 'Exact review is optional. Safety checks run before commit and push.'
-            elif exact:
-                text = 'Safety checks are off. Exact file review is still required.'
-            else:
-                text = 'Both checks are off. Commit directly after confirming the selected changes.'
-            label.configure(text=text, style='CardMuted.TLabel' if exact and safety else 'Attention.TLabel')
-
-    def make_workspace_status(self, parent):
-        card = self.workspace_status_card = ttk.Frame(parent, style='Card.TFrame', padding=14)
-        card.pack(fill='x', pady=(10, 0))
-        heading = ttk.Frame(card, style='Inner.TFrame'); heading.pack(fill='x')
-        ttk.Label(heading, text='Workspace status', style='Section.TLabel').pack(side='left')
-        self.workspace_badge = ttk.Label(heading, style='WorkspaceNeutralBadge.TLabel')
-        self.workspace_badge.pack(side='right', padx=(10, 0))
-        self.workspace_headline = ttk.Label(card, style='WorkspaceHeadline.TLabel', wraplength=350)
-        self.workspace_headline.pack(anchor='w', fill='x', pady=(14, 5))
-        self.workspace_detail = ttk.Label(card, style='CardMuted.TLabel', wraplength=350)
-        self.workspace_detail.pack(anchor='w', fill='x')
-        # Reserve a thin track so starting an operation does not move the card.
-        track = ttk.Frame(card, style='Inner.TFrame', height=4)
-        track.pack(fill='x', pady=(12, 12)); track.pack_propagate(False)
-        self.workspace_progress = ttk.Progressbar(track, mode='indeterminate',
-                                                  style='Workspace.Horizontal.TProgressbar')
-        self.workspace_progress.pack(fill='both', expand=True)
-        summary = ttk.Frame(card, style='Inner.TFrame'); summary.pack(fill='x')
-        summary.columnconfigure(1, weight=1)
-        ttk.Label(summary, text='Sync', style='CardMuted.TLabel').grid(row=0, column=0, sticky='nw', padx=(0, 14), pady=(0, 8))
-        self.workspace_sync = ttk.Label(summary, style='Card.TLabel', wraplength=260)
-        self.workspace_sync.grid(row=0, column=1, sticky='ew', pady=(0, 8))
-        ttk.Label(summary, text='Last activity', style='CardMuted.TLabel').grid(row=1, column=0, sticky='nw', padx=(0, 14))
-        self.workspace_activity = ttk.Label(summary, style='CardMuted.TLabel', wraplength=260)
-        self.workspace_activity.grid(row=1, column=1, sticky='ew')
-        self.workspace_checked = ttk.Label(card, style='CardMuted.TLabel', wraplength=350)
-        self.workspace_checked.pack(anchor='w', fill='x', pady=(14, 0))
-        self.workspace_refresh = ttk.Label(card, style='CardMuted.TLabel', wraplength=350)
-        self.workspace_refresh.pack(anchor='w', fill='x', pady=(3, 0))
-        card.bind('<Configure>', lambda e: self.wrap_labels(e.width - 30,
-            (self.workspace_headline, self.workspace_detail, self.workspace_checked, self.workspace_refresh)))
-        summary.bind('<Configure>', lambda e: self.wrap_labels(e.width - 108,
-            (self.workspace_sync, self.workspace_activity)))
-
-    def record_workspace_activity(self, text, tone='neutral'):
-        """Keep one in-memory outcome; never copy command output into this card."""
-        text = display_path(safe_output(text))
-        self._workspace_activity = (text[:180], tone, datetime.now())
-        self._workspace_action_failed = tone == 'error'
-        self.render_workspace_status()
-
-    def workspace_task_started(self, title):
-        self._workspace_operation = title
-        if title not in STATUS_CHECK_TASKS:
-            self._workspace_action_failed = False
-
-    def workspace_task_finished(self, title, failed=False):
-        self._workspace_operation = ''
-        if failed and title in WORKSPACE_FAILURES:
-            self.record_workspace_activity(WORKSPACE_FAILURES[title], 'error')
-        else:
-            self.render_workspace_status()
-
-    def render_workspace_status(self):
-        """Render cached UI state only: no Git calls, file reads or new timers."""
-        if not hasattr(self, 'workspace_status_card'): return
-        exact, safety = self.check_options()
-        approved = self.matching_review()
-        state = workspace_status(repository=bool(self.repo), busy=self.busy,
-            operation=getattr(self, '_workspace_operation', ''), available=self.status_available,
-            branch=self.branch_name.get(), conflicts=any(c.status in CONFLICTS for c in self.changes),
-            changes=len(self.changes), included=len(self.active_selection()), staged=self.last_staged,
-            reviewed=bool(approved), blocked=bool(safety and approved and any(f.severity == 'block' for f in approved.findings)),
-            identity=all(self._identity), message=bool(self.message.get('1.0', 'end-1c').strip()),
-            head=bool(self.last_head), remote=self.remote_name.get().startswith(('https://github.com/', 'git@github.com:')),
-            sync=self.sync_summary.get(), activity_failed=getattr(self, '_workspace_action_failed', False),
-            exact_review=exact, safety_checks=safety)
-        self._workspace_status_view = state
-        self.workspace_badge.configure(text=state.badge, style=f'Workspace{state.tone.title()}Badge.TLabel')
-        self.workspace_headline.configure(text=state.title)
-        detail = state.detail
-        if self.busy and getattr(self, '_operation_started', None) is not None:
-            detail = self.operation_status_text()
-        self.workspace_detail.configure(text=detail)
-        sync = self.sync_summary.get().removeprefix('Sync: ')
-        counts = re.match(r'^(\d+) ahead / (\d+) behind(?:\s|$)', sync)
-        if not self.repo: sync = 'Open a repository first'
-        elif not self.status_available: sync = 'Unavailable until local status is refreshed'
-        elif counts: sync = f'{counts[1]} ahead · {counts[2]} behind (local refs)'
-        elif ': not fetched / new branch' in sync: sync = 'Not fetched / new branch (local refs)'
-        else: sync = display_path(safe_output(sync))[:160]
-        self.workspace_sync.configure(text=sync)
-        activity = getattr(self, '_workspace_activity', None)
-        if activity:
-            text, tone, when = activity
-            stamp = when.strftime('%H:%M:%S' if when.date() == datetime.now().date() else '%d %b %H:%M')
-            self.workspace_activity.configure(text=f'{stamp} · {text}', style=f'Workspace{tone.title()}.TLabel')
-        else:
-            self.workspace_activity.configure(text='No actions in this repository yet', style='CardMuted.TLabel')
-        checked = getattr(self, '_workspace_checked_at', None)
-        if not self.repo: checked_text = 'Local status: waiting for a repository'
-        elif not checked: checked_text = 'Local status has not been read yet'
-        else:
-            stamp = checked.strftime('%H:%M:%S' if checked.date() == datetime.now().date() else '%d %b %H:%M')
-            checked_text = ('Local status checked ' if self.status_available else 'Last successful local check ') + stamp
-        self.workspace_checked.configure(text=checked_text)
-        if not self.auto_enabled.get(): refresh = 'Auto-refresh off · Use Refresh to check local changes'
-        elif self.busy or self.modal_active(): refresh = 'Auto-refresh paused during this operation'
-        elif self.repo and not self.status_available: refresh = 'Auto-refresh unavailable · Retrying automatically'
-        elif not self.repo: refresh = 'Auto-refresh starts when a repository is open'
-        else: refresh = 'Auto-refresh on · Local changes only'
-        self.workspace_refresh.configure(text=refresh)
-        animate = self.busy and self.current_page == 'workspace'
-        if animate != getattr(self, '_workspace_progress_active', False):
-            if animate: self.workspace_progress.start(12)
-            else: self.workspace_progress.stop(); self.workspace_progress.configure(value=0)
-            self._workspace_progress_active = animate
 
     def view_changed(self, *_):
         self.schedule_render(); self.persist()
@@ -415,7 +208,6 @@ class WorkspaceUI:
 
     def can_select(self):
         return bool(self.repo and self.status_available and not self.busy and not self.last_staged
-                    and not getattr(self, '_tree_rendering', False)
                     and self.branch_name.get() not in ('(detached HEAD)', '—')
                     and not any(c.status in CONFLICTS for c in self.changes))
 
@@ -477,32 +269,19 @@ class WorkspaceUI:
             self.table.selection_set(row); self.inspect_highlighted(); return 'break'
 
     def highlight_all(self, event=None):
-        if getattr(self, '_tree_rendering', False): return 'break'
         self.table.selection_set(tuple(self.row_scopes)); return 'break'
 
     def expand_folders(self, expanded):
         for iid in self.folder_ids:
-            if self.table.exists(iid): self.table.item(iid, open=expanded or not self.table.parent(iid))
+            self.table.item(iid, open=expanded or not self.table.parent(iid))
 
     def render_rows(self):
         if not hasattr(self, 'table'): return
         if self._render_id is not None:
             self.window.after_cancel(self._render_id); self._render_id = None
-        pending = getattr(self, '_row_render_id', None)
-        if pending is not None:
-            self.window.after_cancel(pending); self._row_render_id = None
-        if getattr(self, '_tree_rendering', False):
-            top, highlighted, focused, opened = self._row_view_state
-            highlighted = set(self.table.selection()) or highlighted
-            focused = self.table.focus() or focused
-            opened = dict(opened, **{i: bool(self.table.item(i, 'open')) for i in self.folder_ids if self.table.exists(i)})
-        else:
-            top = self.table.yview()[0] if self.table.get_children() else 0
-            highlighted = set(self.table.selection()); focused = self.table.focus()
-            opened = {i: bool(self.table.item(i, 'open')) for i in self.folder_ids if self.table.exists(i)}
-        self._row_view_state = (top, highlighted, focused, opened)
-        self._row_generation = getattr(self, '_row_generation', 0) + 1
-        generation = self._row_generation
+        top = self.table.yview()[0] if self.table.get_children() else 0
+        highlighted = set(self.table.selection()); focused = self.table.focus()
+        opened = {i: bool(self.table.item(i, 'open')) for i in self.folder_ids if self.table.exists(i)}
         self.table.delete(*self.table.get_children())
         self.row_scopes = {}; self.row_paths = {}; self.folder_ids = set()
         active = self.active_selection()
@@ -513,9 +292,7 @@ class WorkspaceUI:
         for label, color in [('New','green'), ('Deleted','red'), ('Modified','amber'), ('Conflict','red'), ('Risk','amber')]:
             self.table.tag_configure(label, foreground=self.palette[color])
         self.table.tag_configure('Folder', foreground=self.palette['muted'])
-        rows = grouped_rows([c for _, c in visible], self.folder_view.get())
-        payload = []
-        for row in rows:
+        for row in grouped_rows([c for _, c in visible], self.folder_view.get()):
             self.row_scopes[row.iid] = row.paths
             checked = check_state(row.paths, active)
             if row.path:
@@ -529,33 +306,13 @@ class WorkspaceUI:
                 self.folder_ids.add(row.iid)
                 label = f'{len(row.paths & active)}/{len(row.paths)} included'
                 attention = ''; tag = 'Folder'
-            payload.append((row, checked, label, attention, tag))
-        self._tree_rendering = bool(len(payload) > 400 and hasattr(self.table, 'tk'))
-        cursor = [0]
-        def insert_chunk():
-            if generation != self._row_generation or getattr(self, '_closing', False): return
-            self._row_render_id = None
-            deadline = time.monotonic() + .008
-            count = 0
-            while cursor[0] < len(payload):
-                row, checked, label, attention, tag = payload[cursor[0]]
-                self.table.insert(row.parent, 'end', iid=row.iid, text=display_path(row.label),
-                                  values=(checked, label, attention), tags=(tag,),
-                                  open=opened.get(row.iid, not row.parent or len(shown) <= 80))
-                cursor[0] += 1; count += 1
-                if self._tree_rendering and (count >= 160 or time.monotonic() >= deadline): break
-            if cursor[0] < len(payload):
-                self._row_render_id = self.window.after(1, insert_chunk)
-                return
-            self._tree_rendering = False
-            existing = set(self.row_scopes)
-            highlighted_now = set(self.table.selection()) or highlighted
-            focused_now = self.table.focus() or focused
-            self.table.selection_set(tuple(highlighted_now & existing))
-            if focused_now in existing: self.table.focus(focused_now)
-            self.table.yview_moveto(top)
-            self.update_selection_controls()
-        insert_chunk()
+            self.table.insert(row.parent, 'end', iid=row.iid, text=display_path(row.label),
+                              values=(checked, label, attention), tags=(tag,),
+                              open=opened.get(row.iid, not row.parent or len(shown) <= 80))
+        existing = set(self.row_scopes)
+        self.table.selection_set(tuple(highlighted & existing))
+        if focused in existing: self.table.focus(focused)
+        self.table.yview_moveto(top)
         totals = selection_totals(self.changes, active, shown)
         self.count.set(f'{totals["included"]} {"staged" if self.last_staged else "included"}  ·  '
                        f'{totals["excluded"]} not included  ·  {totals["total"]} total changes')
@@ -585,7 +342,7 @@ class WorkspaceUI:
             button.state(['!disabled'] if enabled else ['disabled'])
         self.select_all_btn.configure(text=f'Include all ({len(self.changes)})')
         self.select_all_btn.configure(style='Primary.TButton' if can_select and not self.selected else 'Compact.TButton')
-        self.selection_menu_btn.state(['!disabled'] if self.repo and not self.busy and not getattr(self, '_tree_rendering', False) else ['disabled'])
+        self.selection_menu_btn.state(['!disabled'] if self.repo and not self.busy else ['disabled'])
         highlight = bool(self.highlighted_paths())
         for index, enabled in ((0, can_select and highlight), (1, can_select and highlight),
                                (3, can_select and bool(shown)), (4, can_select and bool(shown))):
@@ -596,8 +353,6 @@ class WorkspaceUI:
         self.clear_filters_btn.state(['!disabled'] if filtered else ['disabled'])
 
     def update_workflow_buttons(self):
-        self.update_check_controls()
-        self.render_workspace_status()
         if self.busy:
             if hasattr(self, 'selection_menu_btn'): self.selection_menu_btn.state(['disabled'])
             return
@@ -605,17 +360,14 @@ class WorkspaceUI:
         attached = bool(self.repo and self.branch_name.get() not in ('(detached HEAD)', '—'))
         conflicts = any(c.status in CONFLICTS for c in self.changes)
         ready = bool(attached and self.status_available and not conflicts and self.active_selection())
-        exact, safety = self.check_options()
-        approved = self.matching_review()
-        review_label = 'Review staged' if self.last_staged else 'Review selected'
-        self.review_btn.configure(text=review_label if exact else review_label + ' (optional)',
+        self.review_btn.configure(text='Review staged' if self.last_staged else 'Review selected',
                                   command=lambda: self.preview(staged=self.last_staged),
-                                  style='Primary.TButton' if exact and not approved else 'TButton')
+                                  style='TButton' if self.review else 'Primary.TButton')
         self.review_btn.state(['!disabled'] if ready else ['disabled'])
         has_message = bool(self.message.get('1.0', 'end-1c').strip())
-        blocked = safety and approved and any(f.severity == 'block' for f in approved.findings)
-        self.commit_btn.state(['!disabled'] if ready and (approved or not exact) and has_message and all(self._identity) and not blocked else ['disabled'])
-        self.commit_btn.configure(style='Primary.TButton' if approved or not exact else 'TButton')
+        blocked = self.review and any(f.severity == 'block' for f in self.review.findings)
+        self.commit_btn.state(['!disabled'] if ready and self.review and has_message and all(self._identity) and not blocked else ['disabled'])
+        self.commit_btn.configure(style='Primary.TButton' if self.review else 'TButton')
         if self.repo and self.last_staged:
             self.unstage_btn.pack(side='left', padx=(0, 6), pady=3)
             self.unstage_btn.state(['!disabled'] if attached and self.status_available and not conflicts else ['disabled'])
@@ -632,13 +384,9 @@ class WorkspaceUI:
             self.review_state.set('Conflicts need resolution outside this app. No commit can be created.')
         elif not attached:
             self.review_state.set('Detached HEAD. Switch to a branch on the Repository page.')
-        elif approved:
+        elif self.review:
             self.review_state.set('Set repository identity on the GitHub account page.' if not all(self._identity)
                 else 'Ready to commit the approved versions.' if has_message else 'Review approved. Enter a commit message.')
-        elif not exact and self.active_selection():
-            self.review_state.set('Set repository identity on the GitHub account page.' if not all(self._identity)
-                else 'Ready to prepare the selected changes for commit.' if has_message
-                else 'Enter a commit message for the selected changes.')
         elif self.last_staged:
             self.review_state.set('Review the exact staged versions. Further working edits will stay outside this commit.')
         elif not self.changes:
@@ -646,7 +394,7 @@ class WorkspaceUI:
         elif self.review_state.get().startswith(('Changes detected', 'Branch changed')):
             pass
         elif self.selected:
-            self.review_state.set(f'{len(self.selected)} included. Review their contents' + (' and safety checks.' if safety else '. Safety checks are off.'))
+            self.review_state.set(f'{len(self.selected)} included. Review their contents and safety checks.')
         else:
             self.review_state.set('Include all changes, folders, or individual files to begin.')
         remote = self.remote_name.get()
@@ -667,31 +415,12 @@ class WorkspaceUI:
         self.switch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
         self.new_branch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
 
-    def background_read(self, action, callback, cancel_event=None):
-        cancel_event = cancel_event or threading.Event()
-        if getattr(self, '_closing', False) or getattr(self, '_close_when_idle', False):
-            cancel_event.set()
-            return cancel_event
-        if not hasattr(self, '_background_cancels'): self._background_cancels = set()
-        self._background_cancels.add(cancel_event)
-        def finish(result, error):
-            self._background_cancels.discard(cancel_event)
-            if not getattr(self, '_closing', False) and not getattr(self, '_close_when_idle', False):
-                callback(result, error)
+    def background_read(self, action, callback):
         def worker():
-            try:
-                with operation(cancel_event, timeout=60):
-                    result, error = action(), None
-            except GitCancelled:
-                result, error = None, 'Read cancelled.'
+            try: result, error = action(), None
             except Exception as exc: result, error = None, safe_output(str(exc))
-            self.events.put(('ui', finish, result, error))
-        try:
-            self.start_worker(worker)
-        except Exception as exc:
-            self._background_cancels.discard(cancel_event)
-            self.events.put(('ui', finish, None, safe_output(str(exc))))
-        return cancel_event
+            self.events.put(('ui', callback, result, error))
+        threading.Thread(target=worker, daemon=True).start()
 
     def inspect_highlighted(self, event=None):
         if self.busy or not self.repo: return 'break'
@@ -719,25 +448,16 @@ class WorkspaceUI:
         if self.busy or not self.require_repo() or not self.status_available: return
         self.invalidate()
         repo, paths = self.repo, tuple(sorted(self.selected))
-        options = self.check_options()
         def action():
-            review = (repo.preview_staged(safety_checks=options[1], include_patch=False) if staged
-                      else repo.preview(paths, safety_checks=options[1], include_patch=False))
+            review = repo.preview_staged() if staged else repo.preview(paths)
             return review, tuple(repo.changes())
         def finish(result):
-            if self.repo is not repo or self.check_options() != options: return
             review, context = result
-            if any(f.severity == 'block' for f in review.findings):
-                self.record_workspace_activity('Review blocked; check the Safety findings', 'warning')
             self.review_dialog(review, context)
-        title = 'Preparing exact review and safety checks…' if options[1] else 'Preparing exact review…'
-        self.task(title, action, finish, self.refresh)
+        self.task('Preparing exact review and safety checks…', action, finish, self.refresh)
 
     @staticmethod
-    def findings_text(findings, checked=True):
-        if not checked:
-            return ('Safety checks are disabled. Content, credentials and file-size limits were not scanned.\n'
-                    'No safety result is available for these versions.\n')
+    def findings_text(findings):
         intro = ('Checks inspect exact Git content locally. They detect a limited set of patterns; '\
                  'they do not verify credentials or guarantee that all secrets were found.\n'
                  'Binary, non-UTF-8, large and incomplete scans require attention. '
@@ -747,7 +467,6 @@ class WorkspaceUI:
             + (f' · line {f.line}' if f.line else '') + f'\n{f.message}' for f in findings)
 
     def review_dialog(self, review, context):
-        options = self.check_options()
         repo = self.repo
         paths = set(review.paths)
         excluded = tuple(c for c in context if c.path not in paths)
@@ -789,8 +508,7 @@ class WorkspaceUI:
         diff_panel.bind('<Configure>',lambda e:file_label.configure(wraplength=max(180,e.width-14)))
         diff = self.readonly_text(diff_panel)
         rows = {str(i): f for i, f in enumerate(review.files)}
-        request = [0]; alive = [True]; reader = {'running': False, 'wanted': None, 'cancel': None}
-        list_job = [None]; list_generation = [0]
+        request = [0]; alive = [True]; reader = {'running': False, 'wanted': None}
 
         def read_latest():
             if reader['running'] or not reader['wanted'] or not alive[0]: return
@@ -804,12 +522,11 @@ class WorkspaceUI:
                     if not error: self.color_diff(diff, value)
                 else:
                     read_latest()
-            reader['cancel'] = self.background_read(lambda: repo.review_file_patch(review, item.path), finish)
+            self.background_read(lambda: repo.review_file_patch(review, item.path), finish)
 
         def choose(event=None):
             if not alive[0] or not files.selection(): return
             item = rows[files.selection()[0]]
-            if reader['cancel'] is not None: reader['cancel'].set()
             request[0] += 1; reader['wanted'] = item
             count = 'binary / non-text' if item.binary else f'+{item.additions or 0} / −{item.deletions or 0}'
             file_info.set(f'{display_path(item.path)}\n{count}  ·  {item.size:,} bytes in reviewed version')
@@ -817,35 +534,17 @@ class WorkspaceUI:
             read_latest()
 
         def filter_files(*_):
-            if not alive[0]: return
-            if list_job[0] is not None:
-                dlg.after_cancel(list_job[0]); list_job[0] = None
-            list_generation[0] += 1
-            generation = list_generation[0]
             selected = files.selection(); selected = selected[0] if selected else None
             files.delete(*files.get_children())
             term = filter_value.get().casefold()
-            matches = [(iid, f) for iid, f in rows.items() if term in f.path.casefold()]
-            cursor = [0]
-            def insert_files():
-                if not alive[0] or generation != list_generation[0]: return
-                list_job[0] = None
-                end = min(cursor[0] + 160, len(matches))
-                for iid, f in matches[cursor[0]:end]:
-                    files.insert('', 'end', iid=iid, values=(display_path(f.path), f.status))
-                cursor[0] = end
-                if end < len(matches):
-                    list_job[0] = dlg.after(1, insert_files); return
-                available = files.get_children()
-                live = files.selection()
-                if live and live[0] in available: pass
-                elif selected in available: files.selection_set(selected)
-                elif available: files.selection_set(available[0])
-                else:
-                    request[0] += 1; reader['wanted'] = None
-                    if reader['cancel'] is not None: reader['cancel'].set()
-                    file_info.set('No included files match this search.'); self.set_text(diff, '')
-            insert_files()
+            for iid, f in rows.items():
+                if term in f.path.casefold(): files.insert('', 'end', iid=iid, values=(display_path(f.path), f.status))
+            available = files.get_children()
+            if selected in available: files.selection_set(selected)
+            elif available: files.selection_set(available[0])
+            else:
+                request[0] += 1; reader['wanted'] = None
+                file_info.set('No included files match this search.'); self.set_text(diff, '')
         files.bind('<<TreeviewSelect>>', choose)
         filter_value.trace_add('write', filter_files)
 
@@ -858,10 +557,8 @@ class WorkspaceUI:
             left_text += '\n'.join(display_path(c.path) for c in further)
         if not excluded and not further: left_text += 'All currently detected changes are represented in this review.\n'
         self.set_text(left, left_text)
-        safety_page = ttk.Frame(tabs)
-        tabs.add(safety_page, text=f'Safety ({len(review.findings)})' if review.safety_checked else 'Safety (off)')
-        safety_text = self.readonly_text(safety_page)
-        self.set_text(safety_text, self.findings_text(review.findings, checked=review.safety_checked))
+        safety_page = ttk.Frame(tabs); tabs.add(safety_page, text=f'Safety ({len(review.findings)})')
+        safety_text = self.readonly_text(safety_page); self.set_text(safety_text, self.findings_text(review.findings))
         summary_page = ttk.Frame(tabs); tabs.add(summary_page, text='Summary')
         summary = self.readonly_text(summary_page)
         self.set_text(summary, detail + f'\n\nReviewed Git tree: {review.tree}\n\n{review.summary}'
@@ -873,12 +570,9 @@ class WorkspaceUI:
             ttk.Label(checks, text=f'Commit blocked: {len(blocks)} blocking finding(s). Open Safety, correct the files and review again.',
                       style='Attention.TLabel', wraplength=1020).pack(anchor='w')
             tabs.select(safety_page)
-        elif review.safety_checked:
+        else:
             ttk.Label(checks, text=f'{len(warnings)} warning(s). Approval applies only to these reviewed versions.',
                       wraplength=1020).pack(anchor='w')
-        else:
-            ttk.Label(checks, text='Safety checks are off. Approval covers the file review only.',
-                      style='Attention.TLabel', wraplength=1020).pack(anchor='w')
         if warnings:
             ttk.Checkbutton(checks, text='I have checked the Safety warnings and the affected files.', variable=acknowledge).pack(anchor='w', pady=(4, 0))
         if excluded or further:
@@ -886,22 +580,12 @@ class WorkspaceUI:
                             variable=acknowledge_left).pack(anchor='w', pady=(4, 0))
 
         def close():
-            alive[0] = False; request[0] += 1
-            if reader['cancel'] is not None: reader['cancel'].set()
-            if list_job[0] is not None: dlg.after_cancel(list_job[0])
-            dlg.destroy()
-            self.render_workspace_status()
+            alive[0] = False; request[0] += 1; dlg.destroy()
         def approve():
             if blocks or not acknowledge.get() or not acknowledge_left.get(): return
-            if self.repo is not repo or self.check_options() != options or review.safety_checked != options[1]:
-                close(); self.invalidate(); self.update_workflow_buttons(); return
             self.epoch += 1; self.review = review
-            checks_text = f'{len(warnings)} warnings checked' if review.safety_checked else 'Safety checks off'
-            self.review_summary.set(f'{len(review.paths)} {"file" if len(review.paths)==1 else "files"} approved · {checks_text}')
-            self.status.set('Review approved')
-            self.record_workspace_activity('Review approved' if review.safety_checked else 'File review approved; safety checks off',
-                                           'success' if review.safety_checked else 'warning')
-            close(); self.update_workflow_buttons(); self.message.focus_set()
+            self.review_summary.set(f'{len(review.paths)} {"file" if len(review.paths)==1 else "files"} approved · {len(warnings)} warnings checked')
+            self.status.set('Review approved'); close(); self.update_workflow_buttons(); self.message.focus_set()
         approve_btn = ttk.Button(bar, text='Approve review', command=approve, style='Primary.TButton')
         approve_btn.pack(side='left')
         ttk.Button(bar, text='Cancel', command=close).pack(side='right')
@@ -911,36 +595,6 @@ class WorkspaceUI:
         # References also make real GUI regression tests able to exercise acknowledgements.
         dlg.review_ack = acknowledge; dlg.left_out_ack = acknowledge_left
         dlg.review_files = files; dlg.review_tabs = tabs; dlg.review_diff = diff
-        dlg.safety_checked = review.safety_checked
         dlg.protocol('WM_DELETE_WINDOW', close); dlg.bind('<Escape>', lambda e: close())
         filter_files()
         dlg.update_idletasks(); split.sashpos(0, 360)
-
-    def safety_confirmation(self, findings):
-        """Acknowledge enabled scanner findings without requiring a file review."""
-        if not findings: return True
-        blocks = tuple(f for f in findings if f.severity == 'block')
-        dlg = tk.Toplevel(self.window); dlg.configure(bg=self.palette['bg'])
-        dlg.title('Safety checks before commit'); self.fit_dialog(dlg, 900, 600, 650, 420)
-        dlg.transient(self.window); dlg.grab_set()
-        panel = self.card(dlg, 'Commit blocked' if blocks else 'Check safety findings',
-                          'Resolve blocking findings before committing.' if blocks else 'Check the findings before the final commit confirmation.')
-        panel.pack(fill='both', expand=True, padx=12, pady=12)
-        actions = ttk.Frame(panel, style='Inner.TFrame'); actions.pack(side='bottom', fill='x', pady=(10, 0))
-        acknowledge = tk.BooleanVar(value=False); accepted = [False]
-        if not blocks:
-            ttk.Checkbutton(panel, text='I have checked the Safety warnings and affected files.',
-                            variable=acknowledge).pack(side='bottom', anchor='w', pady=(8, 0))
-        details = self.readonly_text(panel); self.set_text(details, self.findings_text(findings))
-        def finish():
-            if blocks or not acknowledge.get(): return
-            accepted[0] = True; dlg.destroy()
-        proceed = ttk.Button(actions, text='Continue to confirmation', command=finish, style='Primary.TButton')
-        proceed.pack(side='left')
-        ttk.Button(actions, text='Close' if blocks else 'Cancel', command=dlg.destroy).pack(side='right')
-        def gate(*_): proceed.state(['!disabled'] if not blocks and acknowledge.get() else ['disabled'])
-        acknowledge.trace_add('write', gate); gate()
-        dlg.safety_ack = acknowledge; dlg.safety_continue = proceed
-        dlg.bind('<Escape>', lambda e: dlg.destroy())
-        self.render_workspace_status(); self.window.wait_window(dlg); self.render_workspace_status()
-        return accepted[0]
