@@ -69,6 +69,6 @@ To build the source-based Debian package without PyInstaller:
 bash scripts/package_linux.sh source
 ```
 
-This creates `dist/GitHubCommitGUI-Linux-source_2.6.1_all.deb`. It uses system Python/Tk and Git and is not one of the four files attached to the automated draft release.
+This creates `dist/GitHubCommitGUI-Linux-source_2.6.2_all.deb`. It uses system Python/Tk and Git and is not one of the four files attached to the automated draft release.
 
 For project-specific constraints and checks, see [Safety and privacy](SAFETY.md) and [Workspace](WORKSPACE.md).

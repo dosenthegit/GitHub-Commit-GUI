@@ -1,6 +1,6 @@
 # GitHub Commit GUI
 
-**Version 2.6.1 · Windows and Linux · Local desktop app**
+**Version 2.6.2 · Initial release · Windows and Linux**
 
 Select and review the exact files you want to commit, keep commits local until you approve a push, and create GitHub release tags from the Repository page. The interface is in English and includes Dark, Light and Midnight themes.
 
@@ -29,7 +29,7 @@ Download the package for your computer from the project's GitHub Releases page:
 If you built the optional source-based Debian package, install it with:
 
 ```bash
-sudo apt install ./GitHubCommitGUI-Linux-source_2.6.1_all.deb
+sudo apt install ./GitHubCommitGUI-Linux-source_2.6.2_all.deb
 ```
 
 ### Run from source
@@ -38,8 +38,8 @@ Keep the complete extracted folder together. On Linux Mint, Ubuntu or Debian:
 
 ```bash
 sudo apt install git gh python3 python3-tk
-unzip github-commit-gui-2.6.1.zip
-cd github-commit-gui-2.6.1
+unzip github-commit-gui-2.6.2.zip
+cd github-commit-gui-2.6.2
 bash start.sh
 ```
 
