@@ -1,4 +1,0 @@
-services:
-  workspace:
-    environment:
-      PATCHPLAN_SECURITY_MODE: home

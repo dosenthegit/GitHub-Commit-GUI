@@ -1,4 +1,0 @@
-CREATE TABLE IF NOT EXISTS host_boot (
-  host TEXT PRIMARY KEY,
-  boot INTEGER NOT NULL
-);
