@@ -1,6 +1,6 @@
 # GitHub Commit GUI
 
-**Version 2.6.2 · Initial release · Windows and Linux**
+**Version 2.6.2 · Latest release · Windows and Linux**
 
 Select and review the exact files you want to commit, keep commits local until you approve a push, and create GitHub release tags from the Repository page. The interface is in English and includes Dark, Light and Midnight themes.
 
