@@ -51,7 +51,8 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_release_overview_loads_latest_stable_tag_and_suggests_next(self):
         remote = Path(self.temp.name) / 'remote.git'
-        subprocess.check_call(['git', 'init', '--bare', str(remote)], stdout=subprocess.DEVNULL)
+        subprocess.check_call(['git', 'init', '--bare', '--initial-branch=main', str(remote)],
+                              stdout=subprocess.DEVNULL)
         self.git('tag', 'v2.6.1')
         self.git('push', str(remote), 'main', 'refs/tags/v2.6.1')
         with patch.object(self.repo, 'release_url', return_value=str(remote)):
@@ -67,11 +68,11 @@ class ReleasePreparationTests(unittest.TestCase):
             updated = self.repo.prepare_release_files('v2.7.0', 'Fix login\nAdd release preparation')
         self.assertEqual(set(updated), {'platform_support.py', 'packaging/windows.iss', 'README.md',
                                         'docs/BUILD.md', 'docs/SAFETY.md', 'CHANGELOG.md'})
-        self.assertIn("VERSION = '2.7.0'", (self.root / 'platform_support.py').read_text())
-        self.assertIn('#define AppVersion "2.7.0"', (self.root / 'packaging/windows.iss').read_text())
-        self.assertIn('source_2.7.0.deb', (self.root / 'README.md').read_text())
-        changelog = (self.root / 'CHANGELOG.md').read_text()
-        self.assertIn('## 2.7.0 — Release notes\n\n- Fix login\n- Add release preparation', changelog)
+        self.assertIn("VERSION = '2.7.0'", (self.root / 'platform_support.py').read_text(encoding='utf-8'))
+        self.assertIn('#define AppVersion "2.7.0"', (self.root / 'packaging/windows.iss').read_text(encoding='utf-8'))
+        self.assertIn('source_2.7.0.deb', (self.root / 'README.md').read_text(encoding='utf-8'))
+        changelog = (self.root / 'CHANGELOG.md').read_text(encoding='utf-8')
+        self.assertIn('## 2.7.0 \u2014 Release notes\n\n- Fix login\n- Add release preparation', changelog)
         self.assertTrue(self.repo.changes())
 
     def test_rejects_non_newer_tag_and_empty_notes_without_writing(self):
