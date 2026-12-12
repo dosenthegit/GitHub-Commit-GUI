@@ -666,11 +666,19 @@ class WorkspaceUI:
         self.update_btn.state(['!disabled'] if attached and self.status_available and self.last_head and supported and not self.changes else ['disabled'])
         self.switch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
         self.new_branch_btn.state(['!disabled'] if self.repo and self.status_available and self.last_head and not self.changes else ['disabled'])
-        can_tag_release = bool(self.repo and self.status_available and attached and self.last_head
-                               and is_github_remote(remote) and not self.changes and not self.last_staged)
+        release_enabled = bool(getattr(self, 'repo_release_enabled', False))
+        can_tag_release = bool(self.repo and release_enabled and self.status_available
+                               and attached and self.last_head and is_github_remote(remote)
+                               and not self.changes and not self.last_staged)
         release_tag_btn = getattr(self, 'release_tag_btn', None)
         if release_tag_btn is not None:
             release_tag_btn.state(['!disabled'] if can_tag_release else ['disabled'])
+            prepare_btn = getattr(self, 'release_prepare_btn', None)
+            can_prepare = bool(self.repo and release_enabled and self.status_available
+                               and attached and self.last_head and is_github_remote(remote)
+                               and not self.changes and not self.last_staged)
+            if prepare_btn is not None:
+                prepare_btn.state(['!disabled'] if can_prepare else ['disabled'])
             if is_github_remote(remote):
                 self.release_card.pack(fill='x')
             else:

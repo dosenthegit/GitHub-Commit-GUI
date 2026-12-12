@@ -1,6 +1,6 @@
 # GitHub Commit GUI
 
-**Version 2.6.0 · Windows and Linux · Local desktop app**
+**Version 2.6.1 · Windows and Linux · Local desktop app**
 
 Select and review the exact files you want to commit, keep commits local until you approve a push, and create GitHub release tags from the Repository page. The interface is in English and includes Dark, Light and Midnight themes.
 
@@ -29,7 +29,7 @@ Download the package for your computer from the project's GitHub Releases page:
 If you built the optional source-based Debian package, install it with:
 
 ```bash
-sudo apt install ./GitHubCommitGUI-Linux-source_2.6.0_all.deb
+sudo apt install ./GitHubCommitGUI-Linux-source_2.6.1_all.deb
 ```
 
 ### Run from source
@@ -38,8 +38,8 @@ Keep the complete extracted folder together. On Linux Mint, Ubuntu or Debian:
 
 ```bash
 sudo apt install git gh python3 python3-tk
-unzip github-commit-gui-2.6.0.zip
-cd github-commit-gui-2.6.0
+unzip github-commit-gui-2.6.1.zip
+cd github-commit-gui-2.6.1
 bash start.sh
 ```
 
@@ -56,14 +56,14 @@ The app does not push automatically after a commit. For the available review and
 
 ## Create a GitHub release
 
-The included GitHub Actions workflow creates a **draft release** after a version tag is pushed and all build checks pass.
+The Repository page checks the current commit for a compatible GitHub Actions workflow and loads existing stable version tags. If the workflow creates draft releases from version tags, **Prepare new release…** lets you edit the next tag and enter release notes. The app updates the version in `platform_support.py`, the Windows installer, user-facing version references and `CHANGELOG.md`.
 
-1. Update `VERSION` in `platform_support.py` and update the release notes in `CHANGELOG.md`.
-2. Commit and push those changes. Make sure the working tree is clean.
-3. Open **Repository → Tag release…**. Review the suggested tag from the committed version, such as `v2.6.0`, review the GitHub destination and commit, then confirm.
-4. In GitHub, follow the workflow run. When both platform builds pass, review the draft and publish it when ready. The workflow adds the matching section from `CHANGELOG.md`.
+1. Open **Repository → Prepare new release…**. Check the latest stable tag, edit the suggested new tag if needed, and enter notes users will find useful.
+2. Review the generated file changes, commit them in **Workspace**, and push the branch to GitHub.
+3. Return to **Repository → Publish release tag…**. Confirm the tag and commit. The app pushes only that annotated tag.
+4. GitHub Actions runs the Linux and Windows checks and builds. When they pass, it creates a draft release with the matching changelog notes. Review the draft and publish it on GitHub.
 
-The tag must match the version in `platform_support.py`. The app creates an annotated tag and pushes only that tag; it does not push a branch or overwrite an existing tag. A regular push to `main` or **Run workflow** builds and tests the project but does not create a release. For setup and troubleshooting, see [Build and releases](docs/BUILD.md).
+The tag must be a stable `vMAJOR.MINOR.PATCH` version and newer than the existing stable tag. The app does not replace existing tags. Preparing a release only edits local files; it never commits or pushes them for you. The release controls appear only for a GitHub remote whose committed `.github/workflows/build-release.yml` contains the expected version check and draft-release step. A normal branch push or **Run workflow** does not create a release. See [Build and releases](docs/BUILD.md) for setup and troubleshooting.
 
 Use **Repository → Release history…** to see stable tags, retry a local tag on the current commit, or check a build. Build status and draft links use the signed-in GitHub CLI account.
 

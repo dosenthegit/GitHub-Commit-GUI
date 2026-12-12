@@ -26,7 +26,7 @@ from platform_support import (VERSION, RESOURCE_ROOT, settings_path, external_en
 
 from git_backend import (GitError, Change, Review, RemoteReview, Repository,
                          clean_text, display_path, safe_output, run, stream,
-                         git_remote_url, github_repo_name, change_kind, sensitive_path, operation,
+                         git_remote_url, github_repo_name, is_github_remote, change_kind, sensitive_path, operation,
                          GitCancelled, transport_env)
 
 
@@ -75,6 +75,11 @@ class App(WorkspaceUI):
         if not isinstance(self.release_repository, str): self.release_repository = ''
         self.release_status = tk.StringVar(value='Not checked')
         self.release_source = tk.StringVar(value=self.release_repository or 'Not configured')
+        self.repo_release_status = tk.StringVar(value='Release workflow has not been checked.')
+        self.repo_release_enabled = False
+        self.repo_release_overview = None
+        self.repo_release_cache_key = None
+        self.repo_release_loading_key = None
         self.tools_status = tk.StringVar(value='Not checked')
         try:
             self.app_icon = tk.PhotoImage(file=str(RESOURCE_ROOT / 'assets' / 'icon.png'))
@@ -279,6 +284,7 @@ class App(WorkspaceUI):
             self.window.update_idletasks()
             self.workspace_pane.sashpos(0, int(self.workspace_pane.winfo_width()*0.60)); self.workspace_layout_done=True
         if key=='history' and self.repo and not self.busy: self.load_history()
+        if key=='repositories' and self.repo and not self.busy: self.refresh_release_overview()
         self.render_workspace_status()
 
     def refresh_page(self):
@@ -304,9 +310,11 @@ class App(WorkspaceUI):
         bar=ttk.Frame(c,style='Inner.TFrame'); bar.pack(fill='x')
         self.switch_btn=self.button(bar,'Switch branch',self.choose_branch)
         self.new_branch_btn=self.button(bar,'New branch',self.new_branch)
-        d=self.release_card=self.card(parent,'Release','Requires a clean working tree and a commit already on the GitHub branch. Publishes only an annotated version tag; the workflow prepares a draft release after its checks pass.'); d.pack(fill='x')
+        d=self.release_card=self.card(parent,'Release','The app checks the committed GitHub Actions workflow and existing stable tags. Preparing a release updates the version files and changelog; commit and push those changes before publishing the tag.'); d.pack(fill='x')
+        ttk.Label(d,textvariable=self.repo_release_status,style='CardMuted.TLabel',wraplength=950).pack(anchor='w',pady=(0,8))
         bar=ttk.Frame(d,style='Inner.TFrame'); bar.pack(fill='x')
-        self.release_tag_btn=self.button(bar,'Tag release…',self.prepare_release_tag,style='Primary.TButton')
+        self.release_prepare_btn=self.button(bar,'Prepare new release…',self.prepare_release_tag,style='Primary.TButton')
+        self.release_tag_btn=self.button(bar,'Publish release tag…',self.tag_release)
         self.release_history_btn=self.button(bar,'Release history…',self.show_release_history)
 
     def make_history(self,parent):
@@ -549,11 +557,127 @@ class App(WorkspaceUI):
                 messagebox.showwarning('Branch changed; refresh needed', warning, parent=self.window)
         self.task('Switching branch…',action,finish)
 
+    def refresh_release_overview(self, force=False):
+        if not hasattr(self, 'repo_release_status'):
+            return
+        if not self.repo:
+            self.repo_release_enabled = False
+            self.repo_release_status.set('Open a GitHub repository to check its release workflow.')
+            return
+        remote = self.remote_name.get()
+        if not is_github_remote(remote):
+            self.repo_release_enabled = False
+            self.repo_release_overview = None
+            self.repo_release_cache_key = None
+            self.repo_release_status.set('Automated draft releases are available for GitHub repositories with a compatible release workflow.')
+            self.update_workflow_buttons()
+            return
+        repo = self.repo
+        head = self.last_head or ''
+        cache_key = (repo.root, head)
+        if not force and cache_key == self.repo_release_cache_key and self.repo_release_overview:
+            return
+        if self.repo_release_loading_key == cache_key:
+            return
+        self.repo_release_loading_key = cache_key
+        self.repo_release_status.set('Checking the committed release workflow and stable tags…')
+
+        def loaded(info):
+            if self.repo is not repo: return
+            self.repo_release_loading_key = None
+            self.repo_release_overview = info
+            self.repo_release_cache_key = cache_key
+            self.repo_release_enabled = bool(info['enabled'])
+            if info['enabled']:
+                previous = info['previous'] or 'None found'
+                self.repo_release_status.set(f"Draft release workflow detected · Latest stable tag: {previous} · Next suggestion: {info['proposed']}")
+            else:
+                self.repo_release_status.set('No compatible draft-release workflow was found in the current commit. Check that .github/workflows/build-release.yml creates a draft from a version tag.')
+            self.update_workflow_buttons()
+
+        def failed(error):
+            if self.repo is repo:
+                self.repo_release_loading_key = None
+                self.repo_release_enabled = False
+                self.repo_release_overview = None
+                self.repo_release_status.set('Release information could not be loaded: ' + safe_output(str(error))[:300])
+                self.update_workflow_buttons()
+
+        self.task('Checking release workflow…', repo.release_overview, loaded, failed)
+
     def prepare_release_tag(self):
         if not self.require_repo(): return
         repo = self.repo
-        self.task('Reading release version…', repo.suggested_release_tag,
-                  lambda tag: self.tag_release(tag) if self.repo is repo else None)
+
+        def loaded(info):
+            if self.repo is not repo: return
+            self.repo_release_overview = info
+            self.repo_release_cache_key = (repo.root, info['head'])
+            self.repo_release_loading_key = None
+            self.repo_release_enabled = bool(info['enabled'])
+            if not info['enabled']:
+                self.repo_release_status.set('No compatible draft-release workflow was found in the current commit.')
+                messagebox.showinfo('Prepare release', self.repo_release_status.get(), parent=self.window)
+                return
+            self.show_release_preparation(info)
+
+        def failed(error):
+            self.repo_release_status.set('Release preparation failed: ' + safe_output(str(error))[:300])
+        self.task('Loading previous release tag…', repo.release_overview, loaded, failed)
+
+    def show_release_preparation(self, info):
+        dlg = tk.Toplevel(self.window)
+        dlg.title('Prepare release')
+        dlg.geometry('640x500')
+        dlg.minsize(560, 420)
+        dlg.transient(self.window)
+        dlg.grab_set()
+        panel = self.card(dlg, 'Prepare a new release',
+                          'The app updates the source version, installer and user-facing version references, then adds your notes to CHANGELOG.md. It does not commit or push these changes.')
+        panel.pack(fill='both', expand=True, padx=14, pady=14)
+        ttk.Label(panel, text=f"Latest stable tag: {info['previous'] or 'None found'}\nCurrent source version: {info['current'] or 'Not detected'}",
+                  style='CardMuted.TLabel', justify='left').pack(anchor='w', pady=(0, 10))
+        ttk.Label(panel, text='New release tag (editable)', style='Section.TLabel').pack(anchor='w')
+        tag_var = tk.StringVar(value=info['proposed'])
+        tag_entry = ttk.Entry(panel, textvariable=tag_var)
+        tag_entry.pack(fill='x', pady=(4, 10))
+        ttk.Label(panel, text='Release notes', style='Section.TLabel').pack(anchor='w')
+        notes = tk.Text(panel, height=10, wrap='word')
+        notes.pack(fill='both', expand=True, pady=(4, 8))
+        notes.insert('1.0', 'Describe the changes users will notice.')
+        bar = ttk.Frame(panel, style='Inner.TFrame'); bar.pack(fill='x')
+        ttk.Label(panel, text='After preparation: review and commit the files, push the branch, then publish the matching tag. GitHub Actions creates a draft after both builds pass.',
+                  style='CardMuted.TLabel', wraplength=580).pack(anchor='w', pady=(0, 10))
+
+        def submit():
+            tag = tag_var.get().strip()
+            release_notes = notes.get('1.0', 'end-1c').strip()
+            if not tag or not release_notes:
+                messagebox.showwarning('Prepare release', 'Enter a release tag and notes.', parent=dlg)
+                return
+            if not messagebox.askyesno('Update release files',
+                    f'Update the release version to {tag} and add the notes to CHANGELOG.md?\n\nThe changes will remain uncommitted for review.', parent=dlg):
+                return
+            dlg.destroy()
+            repo = self.repo
+            def finish(paths):
+                if self.repo is not repo: return
+                self.repo_release_cache_key = None
+                self.repo_release_overview = None
+                self.repo_release_status.set(f'Prepared {tag} in {len(paths)} files. Review, commit and push these changes before publishing the tag.')
+                self.record_workspace_activity(f'Release {tag} prepared', 'success')
+                self.refresh()
+                messagebox.showinfo('Release prepared',
+                    f'{tag} is prepared in {len(paths)} files.\n\nReview the changes, commit them and push the branch. Then choose Publish release tag… to start the draft-release workflow.', parent=self.window)
+            def failed(error):
+                self.repo_release_status.set('Release preparation failed: ' + safe_output(str(error))[:300])
+            self.task('Updating release files…', lambda: repo.prepare_release_files(tag, release_notes), finish,
+                      failed)
+
+        ttk.Button(bar, text='Prepare files…', command=submit, style='Primary.TButton').pack(side='left')
+        ttk.Button(bar, text='Cancel', command=dlg.destroy).pack(side='right')
+        dlg.bind('<Escape>', lambda event: dlg.destroy())
+        tag_entry.focus_set()
 
     def show_release_history(self):
         if not self.require_repo(): return
@@ -1311,6 +1435,12 @@ class App(WorkspaceUI):
     def reset_repository(self,snapshot):
         self.message.delete('1.0','end')
         self.selected.clear(); self.pending_paths.clear(); self._removed_selection=0; self.invalidate()
+        self.repo_release_enabled = False
+        self.repo_release_overview = None
+        self.repo_release_cache_key = None
+        self.repo_release_loading_key = None
+        if hasattr(self, 'repo_release_status'):
+            self.repo_release_status.set('Release workflow has not been checked.')
         self.history_head=None; self.history_detail_oid=None
         self.history_table.delete(*self.history_table.get_children())
         self.set_text(self.history_text,'Refresh history for the current repository.')
@@ -1392,6 +1522,14 @@ class App(WorkspaceUI):
         old_pending=set(self.pending_paths)
         old_removed=self._removed_selection
         same_repo=self.last_repo is self.repo
+        release_head_changed = not same_repo or head != self.last_head
+        if release_head_changed:
+            self.repo_release_enabled = False
+            self.repo_release_overview = None
+            self.repo_release_cache_key = None
+            self.repo_release_loading_key = None
+            if hasattr(self, 'repo_release_status'):
+                self.repo_release_status.set('The current commit changed. Check its release workflow on the Repository page.')
         if not same_repo:
             self._workspace_activity = None
             self._workspace_action_failed = False
@@ -1421,6 +1559,8 @@ class App(WorkspaceUI):
             self.render_rows()
         if branch_changed and not self.review: self.review_state.set('Branch changed. Select and review files again.')
         self.update_workflow_buttons()
+        if release_head_changed and self.current_page == 'repositories' and not self.busy:
+            self.window.after(0, self.refresh_release_overview)
 
     def refresh(self):
         if self.busy: return

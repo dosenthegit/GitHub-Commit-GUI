@@ -10,22 +10,15 @@ The release job needs the repository's Actions policy to allow the workflow's `c
 
 ## Create and publish a release
 
-1. Update `VERSION` in `platform_support.py` and add user-facing notes to `CHANGELOG.md`. Keep the version consistent in the README and installer default in `packaging/windows.iss`.
-2. Commit and push the changes. Make sure the project is clean and the commit you want to release is checked out.
-3. In the app, open **Repository → Tag release…**. Confirm the matching stable tag, such as `v2.6.0`, review the destination and commit, then confirm.
-4. Open the tag's workflow run in GitHub Actions. After its Windows and Linux builds pass, review the draft and its files. The workflow prepends the matching version section from `CHANGELOG.md` to the generated GitHub notes. Publish the draft when ready.
+1. Open the project in GitHub Commit GUI and choose **Repository → Prepare new release…**. The app checks the committed release workflow and stable remote tags, then suggests a tag newer than the current source version and latest stable tag. Edit the tag and enter user-facing release notes.
+2. Confirm **Prepare files…**. The app updates `VERSION` in `platform_support.py`, the Windows installer default, version references in the README/build/safety guides, and a new release section in `CHANGELOG.md`. These remain ordinary local changes for review.
+3. Review the files in Workspace, commit them and push the branch. Make sure the commit you want to release is checked out and the working tree is clean.
+4. Choose **Repository → Publish release tag…**. Confirm the version tag, destination and commit. The app creates an annotated tag and pushes only that tag.
+5. Follow the run under GitHub **Actions**. After the Windows and Linux builds pass, the workflow creates a draft. Review its downloads and notes, then publish the draft on GitHub.
 
-The tag must match `VERSION` exactly, in `vMAJOR.MINOR.PATCH` form. The app creates an annotated tag and pushes only that tag. It requires a clean working tree and will not replace an existing local or remote tag. A failed push may leave the tag local. Open **Tag release…** with the same version to retry if the local tag still points to the release commit.
+The workflow requires the repository's Actions policy to allow its `contents: write` permission. It runs only for a pushed version tag, and only after the Linux and Windows jobs succeed. A branch push or manual **Run workflow** builds and tests the project but does not publish a release.
 
-The workflow builds these release files:
-
-- `GitHubCommitGUI-Windows-x64.exe`
-- `GitHubCommitGUI-Windows-x64-Setup.exe`
-- `GitHubCommitGUI-Linux-x64.AppImage`
-- `GitHubCommitGUI-Linux-amd64.deb`
-- `SHA256SUMS.txt`
-
-The release is created as a **draft**. Check the build log and downloads before publishing. `SHA256SUMS.txt` can be checked with `sha256sum -c SHA256SUMS.txt` on Linux or `Get-FileHash -Algorithm SHA256 <filename>` in PowerShell. Checksums detect file corruption; they do not prove who published a file.
+The tag must match `VERSION` exactly in `vMAJOR.MINOR.PATCH` form. The app does not overwrite existing local or remote tags. A failed push may leave a local tag; choose **Publish release tag…** with the same version to retry if the local tag still points to the intended release commit.
 
 ### If no draft appears
 
@@ -76,6 +69,6 @@ To build the source-based Debian package without PyInstaller:
 bash scripts/package_linux.sh source
 ```
 
-This creates `dist/GitHubCommitGUI-Linux-source_2.6.0_all.deb`. It uses system Python/Tk and Git and is not one of the four files attached to the automated draft release.
+This creates `dist/GitHubCommitGUI-Linux-source_2.6.1_all.deb`. It uses system Python/Tk and Git and is not one of the four files attached to the automated draft release.
 
 For project-specific constraints and checks, see [Safety and privacy](SAFETY.md) and [Workspace](WORKSPACE.md).

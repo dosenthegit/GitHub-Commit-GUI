@@ -1325,7 +1325,7 @@ class Repository:
     @staticmethod
     def validate_release_tag(tag):
         if not isinstance(tag, str) or not RELEASE_TAG_PATTERN.fullmatch(tag):
-            raise GitError('Enter a stable release tag in vMAJOR.MINOR.PATCH format, for example v2.6.0.')
+            raise GitError('Enter a stable release tag in vMAJOR.MINOR.PATCH format, for example v1.2.3.')
         return tag
 
     def _remote_tag_oid(self, url, tag):
@@ -1367,6 +1367,152 @@ class Repository:
             return self.validate_release_tag('v' + version)
         except (IndexError, ValueError, SyntaxError, GitError):
             raise GitError('Set a stable VERSION string in the committed platform_support.py.') from None
+
+    def release_workflow_enabled(self, head=None):
+        """Return whether the committed GitHub workflow can publish draft releases."""
+        head = head or self.head()
+        if not head:
+            return False
+        workflow = self.git('show', head + ':.github/workflows/build-release.yml', allowed=(0, 128))
+        if workflow.returncode:
+            return False
+        text = clean_text(workflow.stdout)
+        return bool(
+            re.search(r"(?m)^\s*tags:\s*\[[^\]]*v\*", text)
+            and 'platform_support import VERSION' in text
+            and 'gh release create' in text
+            and '--draft' in text
+        )
+
+    @staticmethod
+    def _release_version(tag):
+        Repository.validate_release_tag(tag)
+        return tuple(int(part) for part in tag[1:].split('.'))
+
+    def release_overview(self):
+        """Read the committed release workflow and stable remote tags."""
+        head = self.head()
+        url = self.release_url()
+        enabled = self.release_workflow_enabled(head)
+        current = self.suggested_release_tag(head) if enabled else ''
+        tags_url, tags = self.release_tag_history()
+        if tags_url != url:
+            raise GitError('GitHub destination changed while reading release information.')
+        remote_tags = [tag for tag, (_, _, remote, _, _) in tags if remote]
+        remote_tags.sort(key=self._release_version)
+        previous = remote_tags[-1] if remote_tags else ''
+        latest_version = self._release_version(previous) if previous else (0, 0, 0)
+        current_version = self._release_version(current) if current else (0, 0, 0)
+        base = max(latest_version, current_version)
+        proposed = f'v{base[0]}.{base[1]}.{base[2] + 1}'
+        return {'url': url, 'enabled': enabled, 'current': current,
+                'previous': previous, 'proposed': proposed, 'head': head}
+
+    def prepare_release_files(self, tag, notes):
+        """Update this app's release metadata without staging or committing it."""
+        tag = self.validate_release_tag(tag)
+        notes = notes.strip()
+        if not notes:
+            raise GitError('Add release notes before preparing the release.')
+        self.require_clean_worktree()
+        head = self.head()
+        if not head or not self.release_workflow_enabled(head):
+            raise GitError('This commit does not contain a compatible GitHub draft-release workflow.')
+        overview = self.release_overview()
+        if overview['head'] != head:
+            raise GitError('The current commit changed while reading release information.')
+        current_tag = self.suggested_release_tag(head)
+        current_version = self._release_version(current_tag)
+        tag_version = self._release_version(tag)
+        if tag_version <= current_version:
+            raise GitError(f'Choose a tag newer than the committed version {current_tag}.')
+        if overview['previous'] and tag_version <= self._release_version(overview['previous']):
+            raise GitError(f'Choose a tag newer than the latest existing stable tag {overview["previous"]}.')
+        old_version = current_tag[1:]
+        new_version = tag[1:]
+        updates = {}
+
+        def read(rel):
+            path = Path(self.root) / rel
+            parent = path.parent
+            while parent != Path(self.root) and parent != parent.parent:
+                if parent.is_symlink():
+                    raise GitError(f'Required release directory is unsafe: {rel}')
+                parent = parent.parent
+            if path.is_symlink() or not path.is_file():
+                raise GitError(f'Required release file is missing or unsafe: {rel}')
+            tracked = self.git('ls-files', '--error-unmatch', '--', rel, allowed=(0, 1))
+            if tracked.returncode:
+                raise GitError(f'Required release file is not tracked by Git: {rel}')
+            value = path.read_text(encoding='utf-8')
+            updates[rel] = value
+            return value
+
+        source = read('platform_support.py')
+        if not re.search(rf"(?m)^VERSION\s*=\s*(['\"]){re.escape(old_version)}\1\s*$", source):
+            raise GitError('The committed VERSION assignment could not be updated safely.')
+        updates['platform_support.py'] = re.sub(
+            rf"(?m)^(VERSION\s*=\s*['\"]){re.escape(old_version)}(['\"]\s*)$",
+            rf'\g<1>{new_version}\g<2>', source, count=1)
+
+        installer = read('packaging/windows.iss')
+        if old_version not in installer:
+            raise GitError('The Windows installer version could not be updated safely.')
+        updates['packaging/windows.iss'] = installer.replace(old_version, new_version, 1)
+
+        for rel in ('README.md', 'docs/BUILD.md', 'docs/SAFETY.md'):
+            content = read(rel)
+            if old_version not in content:
+                raise GitError(f'The documented version could not be updated safely in {rel}.')
+            updates[rel] = content.replace(old_version, new_version)
+
+        changelog = read('CHANGELOG.md')
+        if re.search(rf'(?m)^##\s+v?{re.escape(new_version)}(?:\s|$)', changelog):
+            raise GitError(f'CHANGELOG.md already contains a section for {new_version}.')
+        lines = [line.strip() for line in notes.splitlines() if line.strip()]
+        formatted_notes = '\n'.join(line if line.startswith(('-', '*')) else '- ' + line for line in lines)
+        updates['CHANGELOG.md'] = f'# Changelog\n\n## {new_version} — Release notes\n\n{formatted_notes}\n\n' + changelog.removeprefix('# Changelog\n').lstrip()
+
+        # Prepare every new value first; then replace files atomically one at a time.
+        root = Path(self.root)
+        originals = {rel: (root / rel).read_bytes() for rel in updates}
+        original_modes = {rel: stat.S_IMODE((root / rel).stat().st_mode) for rel in updates}
+        temps = {}
+        try:
+            for rel, content in updates.items():
+                path = root / rel
+                fd, temp_name = tempfile.mkstemp(prefix='.release-', dir=path.parent)
+                temps[rel] = temp_name
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.chmod(temp_name, original_modes[rel])
+            replaced = []
+            try:
+                for rel, temp_name in temps.items():
+                    os.replace(temp_name, root / rel)
+                    replaced.append(rel)
+            except OSError:
+                for rel in replaced:
+                    path = root / rel
+                    fd, restore_name = tempfile.mkstemp(prefix='.release-rollback-', dir=path.parent)
+                    with os.fdopen(fd, 'wb') as stream:
+                        stream.write(originals[rel])
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.chmod(restore_name, original_modes[rel])
+                    os.replace(restore_name, path)
+                raise
+        except OSError as exc:
+            raise GitError(f'Release files were not fully updated: {exc}') from None
+        finally:
+            for temp_name in temps.values():
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
+        return tuple(updates)
 
     def release_url(self):
         return github_url(self.remote_url(push=True))
@@ -1420,6 +1566,10 @@ class Repository:
         remote_oid = self._remote_tag_oid(url, tag)
         if remote_oid:
             raise GitError(f'Remote tag {tag} already exists. Release tags are never overwritten.')
+        _, known_tags = self.release_tag_history()
+        previous = next((name for name, (_, _, remote_tag, _, _) in known_tags if remote_tag), '')
+        if previous and self._release_version(tag) <= self._release_version(previous):
+            raise GitError(f'Release tag {tag} must be newer than the latest existing stable tag {previous}.')
         if (self.head(), self.branch(), self.release_url()) != (head, branch, url):
             raise GitError('Branch, commit or GitHub destination changed during release-tag review. Try again.')
         return ReleaseTagReview(tag, f'Release {tag}', branch, url, head, local_oid)

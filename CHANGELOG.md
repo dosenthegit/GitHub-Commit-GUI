@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.1 — Guided release preparation — 2026-12-12
+
+- Detect whether the committed GitHub Actions workflow supports version-tag draft releases and show the latest stable remote tag.
+- Prepare a release by editing the tag and notes in the app. Update the version source, Windows installer, user-facing version references and changelog together; changes remain local for review and commit.
+- Keep tag publication as a separate step after the updated branch commit is pushed, so the workflow builds the tagged source and creates a draft only after checks pass.
+- Add regression coverage for workflow detection, version updates, changelog notes and rejection of older tags.
+
 ## 2.6.0 — Release tracking and private Git servers
 
 - Suggest the version tag from the committed source and stop tags that would fail the included workflow version check.
